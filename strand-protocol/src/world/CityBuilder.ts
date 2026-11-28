@@ -1166,13 +1166,68 @@ export const MEGA_REFL = {
   /** Screens whose centre sits above this height (and every RING) never reflect in the street. */
   MAX_Y_M: 42,
   /**
-   * Linear AD_HUES[cell] colour multiplier written to uMegaReflCol.rgb. Lead tune 1.5 → 3.0: after the puddle
-   * wet mask, grazing Fresnel and the spec's 0.65 factor, 1.5 only lifted the asphalt by a barely visible wash.
+   * Linear AD_HUES[cell] colour multiplier written to uMegaReflCol.rgb. 12A-Fix: the screen-rectangle test confines
+   * the reflection to true streaks, so the 12A spec's 1.5 read too faint (S4 deck: 1.2 % of pixels, +0.16 mean);
+   * raised to the 12A-Fix cap of 2.0 (hard ceiling — never above).
    */
-  INTENSITY: 3.0,
+  INTENSITY: 2.0,
 } as const;
 
-/** 12A-2 anisotropic wet-ribbon reflections of the nearest Mega-Billboards (road material, `lights_fragment_end`). */
+const ribSmooth = (e0: number, e1: number, x: number): number => {
+  const k = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
+  return k * k * (3 - 2 * k);
+};
+
+/**
+ * 12A-Fix §4.1.4 pure TS mirror of the road shader's Mega-Billboard ray → rectangle loop body (unit-testable
+ * geometry reference). Returns `mU * mV * tail` only: no wet mask, Fresnel, distance attenuation, 85 m cut or colour.
+ * `rDir` (reflected ray) is normalised here, `(nx, nz)` is the screen's outward normal, `roughR` the raw `sRibR`.
+ * Zero allocations (scalars only).
+ */
+export function megaRibbonMask(
+  frag: THREE.Vector3,
+  rDir: THREE.Vector3,
+  centre: THREE.Vector3,
+  nx: number,
+  nz: number,
+  halfW: number,
+  halfH: number,
+  twoSided: boolean,
+  roughR: number,
+): number {
+  const rl = Math.hypot(rDir.x, rDir.y, rDir.z) || 1;
+  const rx = rDir.x / rl;
+  const ry = rDir.y / rl;
+  const rz = rDir.z / rl;
+  if (!(ry > 0.02)) return 0; // only rays leaving the asphalt upward can reach a screen
+  const rough = ribSmooth(0.14, 0.42, roughR);
+  const softK = 0.004 + (0.02 - 0.004) * rough;
+  const upK0 = 0.6 + (2.4 - 0.6) * rough;
+  const upK1 = 0.02 + (0.08 - 0.02) * rough;
+  const tbx = centre.x - frag.x;
+  const tby = centre.y - frag.y;
+  const tbz = centre.z - frag.z;
+  const fn = tbx * nx + tbz * nz;
+  if (!twoSided && fn > 0) return 0; // fragment behind a one-sided screen
+  const den = rx * nx + rz * nz;
+  if (Math.abs(den) < 1e-3) return 0; // ray parallel to the screen plane
+  const t = fn / den; // path length along the unit ray to the plane
+  if (t <= 0) return 0;
+  const hx = rx * t - tbx; // hit point relative to the screen centre
+  const hy = ry * t - tby;
+  const hz = rz * t - tbz;
+  const u = Math.abs(hx * -nz + hz * nx); // along the screen width (tangent = (-nz, nx))
+  const v = hy; // along the screen height
+  const softU = 0.12 + halfW * 0.06 + t * softK;
+  const upT = halfH * upK0 + t * upK1;
+  const downT = 0.25 + t * 0.01;
+  const mU = 1 - ribSmooth(halfW - softU, halfW + softU, u);
+  const mV = ribSmooth(-halfH - downT, -halfH, v) * (1 - ribSmooth(halfH, halfH + upT, v));
+  const tail = v > halfH ? 1 - 0.6 * Math.min(1, Math.max(0, (v - halfH) / Math.max(upT, 1e-3))) : 1;
+  return mU * mV * tail;
+}
+
+/** 12A-2 wet-street screen-rectangle reflections of the nearest Mega-Billboards (road material, `lights_fragment_end`). */
 const GLSL_MEGA_REFL_PARS = /* glsl */ `
   uniform vec4 uMegaReflPos[${MEGA_REFL.MAX}];
   uniform vec4 uMegaReflCol[${MEGA_REFL.MAX}];
@@ -2134,10 +2189,12 @@ export class CityBuilder {
   /** Wet road atlas: per-vertex atlas rect + continuous tile UV, sampled with textureGrad(fract()). */
   private createRoadMaterial(): THREE.MeshStandardMaterial {
     const r = this.tex.roads;
-    // 12A-2 anisotropic wet-ribbon reflections of the nearest Mega-Billboards (inside lights_fragment_end).
+    // 12A-2 / 12A-Fix A2 wet-street reflections of the nearest Mega-Billboards (inside lights_fragment_end): the
+    // reflected view ray is intersected with each screen's rectangle (ray → plane → in-rect test with a rough-wet
+    // blur that stays as tight as the screen width horizontally and stretches toward the viewer).
     const megaRefl = /* glsl */ `
-        // Audit fix: street-level effect — fades out as the camera rises 3 → 8 m above the asphalt (the 0.35 vertical
-        // squash would otherwise align almost any steep reflection and flood the street seen from decks / roofs).
+        // Street-level effect: fades out as the camera rises 3 → 8 m above the asphalt (decks / roofs see the
+        // street at steep angles where a mirror-like streak no longer reads).
         float sMegaH = 1.0 - smoothstep(3.0, 8.0, cameraPosition.y - vCityWorld.y);
         float sRibR = min(roughnessFactor, sGutterR);
         if (uMegaReflEnabled > 0.5 && uMegaReflCount > 0 && sRibR < 0.42 && sMegaH > 0.0) {
@@ -2147,22 +2204,43 @@ export class CityBuilder {
           vec3 sWorldN = normalize(transformNormalByInverseViewMatrix(normal, viewMatrix));
           vec3 sR = reflect(-sV, sWorldN);
           float fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(sWorldN, sV), 0.0, 1.0), 4.0);
-          vec3 sRs = normalize(vec3(sR.x, sR.y * 0.35, sR.z));
           vec3 ribbonSum = vec3(0.0);
-          for (int i = 0; i < ${MEGA_REFL.MAX}; i++) {
-            if (i >= uMegaReflCount) break;
-            vec3 toB = uMegaReflPos[i].xyz - vCityWorld;
-            // Only asphalt in front of a one-sided screen can mirror it (no light through the host wall).
-            if (uMegaReflNrm[i].z < 0.5 && dot(toB.xz, uMegaReflNrm[i].xy) > 0.0) continue;
-            float dist = length(toB);
-            if (dist > 85.0) continue;
-            vec3 Ldir = toB / max(dist, 1e-3);
-            // Anisotropic stretch: tight horizontally (screen width), elongated vertically along the wet asphalt.
-            float alignY = max(dot(sRs, normalize(vec3(Ldir.x, Ldir.y * 0.35, Ldir.z))), 0.0);
-            float spread = mix(42.0, 10.0, clamp(uMegaReflPos[i].w / 8.0, 0.0, 1.0));
-            float lobe = pow(alignY, spread * mix(1.2, 0.45, sRibR));
-            float atten = 1.0 / (1.0 + dist * dist * 0.0018);
-            ribbonSum += uMegaReflCol[i].rgb * lobe * atten;
+          if (sR.y > 0.02) {                                   // only rays leaving the asphalt upward can reach a screen
+            // Loop-invariant roughness terms (hoisted).
+            float rough = smoothstep(0.14, 0.42, sRibR);
+            float softK = mix(0.004, 0.02, rough);
+            float upK0 = mix(0.6, 2.4, rough);
+            float upK1 = mix(0.02, 0.08, rough);
+            for (int i = 0; i < ${MEGA_REFL.MAX}; i++) {
+              if (i >= uMegaReflCount) break;
+              vec3 toB = uMegaReflPos[i].xyz - vCityWorld;      // fragment → screen centre
+              vec2 nB = uMegaReflNrm[i].xy;                     // outward screen normal (xz)
+              bool twoSided = uMegaReflNrm[i].z > 0.5;
+              if (!twoSided && dot(toB.xz, nB) > 0.0) continue; // fragment behind a one-sided screen
+              float dist = length(toB);
+              if (dist > 85.0) continue;
+              float den = dot(sR.xz, nB);
+              if (abs(den) < 1e-3) continue;                    // ray parallel to the screen plane
+              float t = dot(toB.xz, nB) / den;                  // path length along sR (unit) to the plane
+              if (t <= 0.0) continue;                           // (one-sided: t > 0 after the cull above implies a front-face hit)
+              vec3 hp = vCityWorld + sR * t - uMegaReflPos[i].xyz;   // hit point relative to the screen centre
+              float u = abs(hp.x * -nB.y + hp.z * nB.x);        // along the screen width (tangent = (-nz, nx))
+              float v = hp.y;                                   // along the screen height
+              float hw = uMegaReflPos[i].w;
+              float hh = uMegaReflCol[i].w;
+              // Rough-wet blur: horizontal edges stay tight (the screen width), vertical tolerance grows with
+              // roughness and path length. Wet-street streaks run TOWARD THE VIEWER, and nearer asphalt sends
+              // steeper rays that pass ABOVE the screen, so the long tolerance sits above the top edge (v > +hh).
+              float softU = 0.12 + hw * 0.06 + t * softK;
+              float upT   = hh * upK0 + t * upK1;
+              float downT = 0.25 + t * 0.01;
+              float mU = 1.0 - smoothstep(hw - softU, hw + softU, u);
+              float mV = smoothstep(-hh - downT, -hh, v) * (1.0 - smoothstep(hh, hh + upT, v));
+              // Streak tail fades with the vertical overshoot (no hard cut at hh + upT).
+              float tail = v > hh ? 1.0 - 0.6 * clamp((v - hh) / max(upT, 1e-3), 0.0, 1.0) : 1.0;
+              float atten = 1.0 / (1.0 + dist * dist * 0.0018);
+              ribbonSum += uMegaReflCol[i].rgb * (mU * mV * tail * atten);
+            }
           }
           reflectedLight.indirectSpecular += ribbonSum * wetMask * fres * 0.65;
         }
@@ -2247,7 +2325,7 @@ export class CityBuilder {
             reflectedLight.directSpecular *= mix(vec3(1.0), sFilm * 1.7, sK);
           }`);
     };
-    mat.customProgramCacheKey = () => 'strand-road-v15';
+    mat.customProgramCacheKey = () => 'strand-road-v16';
     return mat;
   }
 
@@ -9003,33 +9081,31 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
 
     // 10D-1 expressway traffic lanes (own RNG stream: layouts stay where they were).
     this.traffic.setLanes(trafficLanes, trafficRng);
-    // 12A-2 reflection pool of the street-level Mega-Billboards (RING segments and screens above 42 m skipped).
-    // Audit fix: pieces sharing a `group` (L-corner halves) are ONE screen → one pool entry (area-weighted centre,
-    // summed normal, extent covering every piece), so a single screen can never fill several slots.
+    // 12A-2 / 12A-Fix A1 reflection pool: ONE entry per physical planar screen (RING segments and records above
+    // 42 m skipped per record). AVENUE / PERIMETER / BLADE records map 1:1; a CORNER group (2 arms × n stacked tiers)
+    // gives one entry per (group, arm): the tiers of an arm share x / z / w / normal, so they merge vertically into a
+    // single rectangle (the ~1 m tier gaps vanish under the wet blur). Each entry keeps its real outward normal, so
+    // the road shader can intersect the reflected ray with the screen plane (BLADE is the only two-sided kind).
     this.megaCount = 0;
-    const megaGroupSlot = new Map<number, number>();
-    const megaArea = new Float32Array(CAP.MEGA);
+    const megaArm = new Map<string, number>();
+    const megaYMin = new Float32Array(CAP.MEGA);
+    const megaYMax = new Float32Array(CAP.MEGA);
     for (let i = 0; i < megaRecords.length; i++) {
       const r = megaRecords[i];
       if (r.kind === 'RING' || r.y > MEGA_REFL.MAX_Y_M) continue;
-      const a = Math.max(1e-3, r.w * r.h);
-      const g = r.group >= 0 ? megaGroupSlot.get(r.group) : undefined;
-      if (g !== undefined) {
-        const t = megaArea[g] + a;
-        for (let c = 0; c < 3; c++) this.megaPos[g * 3 + c] = (this.megaPos[g * 3 + c] * megaArea[g] + (c === 0 ? r.x : c === 1 ? r.y : r.z) * a) / t;
-        megaArea[g] = t;
-        this.megaNrm[g * 3] += r.nx;
-        this.megaNrm[g * 3 + 1] += r.nz;
-        // BLADEs read from both sides; so does an L-corner (arms > 45° apart): its merged diagonal normal would cut
-        // the ribbon along a straight line near the outer arm ends (the only blind quadrant is inside the building).
-        const r0 = megaRecords[this.megaSrcIdx[g]];
-        if (r.kind === 'BLADE' || r.nx * r0.nx + r.nz * r0.nz < Math.SQRT1_2) this.megaNrm[g * 3 + 2] = 1;
+      const armKey = r.kind === 'CORNER' ? `${r.group}:${r.nx}:${r.nz}` : '';
+      const arm = armKey ? megaArm.get(armKey) : undefined;
+      if (arm !== undefined) {
+        megaYMin[arm] = Math.min(megaYMin[arm], r.y - r.h / 2);
+        megaYMax[arm] = Math.max(megaYMax[arm], r.y + r.h / 2);
+        if (r.y < megaRecords[this.megaSrcIdx[arm]].y) this.megaSrcIdx[arm] = i; // source = lowest eligible tier
         continue;
       }
       if (this.megaCount >= CAP.MEGA) continue;
       const j = this.megaCount++;
-      if (r.group >= 0) megaGroupSlot.set(r.group, j);
-      megaArea[j] = a;
+      if (armKey) megaArm.set(armKey, j);
+      megaYMin[j] = r.y - r.h / 2;
+      megaYMax[j] = r.y + r.h / 2;
       _col.setHex(AD_HUES[r.cell]);
       this.megaPos[j * 3] = r.x;
       this.megaPos[j * 3 + 1] = r.y;
@@ -9037,28 +9113,16 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
       this.megaCol[j * 3] = _col.r * MEGA_REFL.INTENSITY;
       this.megaCol[j * 3 + 1] = _col.g * MEGA_REFL.INTENSITY;
       this.megaCol[j * 3 + 2] = _col.b * MEGA_REFL.INTENSITY;
+      this.megaSize[j * 2] = r.w / 2;
       this.megaNrm[j * 3] = r.nx;
       this.megaNrm[j * 3 + 1] = r.nz;
       this.megaNrm[j * 3 + 2] = r.kind === 'BLADE' ? 1 : 0;
       this.megaSrcIdx[j] = i;
     }
-    // Second pass: normalise merged normals; half extents cover every piece of the screen.
+    // Vertical extent: the merged tier span for CORNER arms (identical to r.y ± r.h / 2 for single records).
     for (let j = 0; j < this.megaCount; j++) {
-      const nl = Math.hypot(this.megaNrm[j * 3], this.megaNrm[j * 3 + 1]) || 1;
-      this.megaNrm[j * 3] /= nl;
-      this.megaNrm[j * 3 + 1] /= nl;
-      this.megaSize[j * 2] = 0;
-      this.megaSize[j * 2 + 1] = 0;
-    }
-    for (let i = 0; i < megaRecords.length; i++) {
-      const r = megaRecords[i];
-      if (r.kind === 'RING' || r.y > MEGA_REFL.MAX_Y_M) continue;
-      let j = r.group >= 0 ? (megaGroupSlot.get(r.group) ?? -1) : -1;
-      if (j < 0) for (let k = 0; k < this.megaCount; k++) if (this.megaSrcIdx[k] === i) { j = k; break; }
-      if (j < 0) continue;
-      const off = Math.hypot(r.x - this.megaPos[j * 3], r.z - this.megaPos[j * 3 + 2]);
-      this.megaSize[j * 2] = Math.max(this.megaSize[j * 2], off + r.w / 2);
-      this.megaSize[j * 2 + 1] = Math.max(this.megaSize[j * 2 + 1], Math.abs(r.y - this.megaPos[j * 3 + 1]) + r.h / 2);
+      this.megaPos[j * 3 + 1] = (megaYMin[j] + megaYMax[j]) / 2;
+      this.megaSize[j * 2 + 1] = (megaYMax[j] - megaYMin[j]) / 2;
     }
     this.uMegaReflCount.value = 0;
     this.megaReflSrc.fill(-1);

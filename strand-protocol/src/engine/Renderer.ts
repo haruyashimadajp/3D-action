@@ -54,20 +54,23 @@ export function anamorphicStrength(preset: QualityPreset, lowLatency: boolean): 
   return RENDER.ANAMORPHIC;
 }
 
-/** 12A-4 aerial perspective: share of `palette[0]` blended into COLORS.FOG_ABYSS (linear working space). */
-export const SECTOR_FOG_TINT = 0.12;
+/**
+ * 12A-4 aerial perspective: share of `palette[0]` blended (in sRGB space) into COLORS.FOG_ABYSS. 12A-Fix: 0.12 → 0.06
+ * (0.12 lifted the S1 / S4 horizon haze by +38 % / +47 % and the towers lost their black-silhouette contrast).
+ */
+export const SECTOR_FOG_TINT = 0.06;
 const _sectorTint = new THREE.Color();
 
 /**
- * 12A-4 pure helper: writes COLORS.FOG_ABYSS lerped 12 % toward `palette[0]` (linear-space THREE.Color lerp)
+ * 12A-4 pure helper: writes COLORS.FOG_ABYSS blended SECTOR_FOG_TINT (6 %) toward `palette[0]` in sRGB space
  * into `out` and returns it. Missing / invalid palette entries leave the plain abyss colour. Zero allocations.
  */
 export function sectorFogColor(palette: readonly number[], out: THREE.Color): THREE.Color {
   out.setHex(COLORS.FOG_ABYSS);
   const p0 = palette.length > 0 ? palette[0] : undefined;
   if (typeof p0 !== 'number' || !Number.isFinite(p0)) return out;
-  // Perceptual (sRGB-space) blend: a linear-space 12 % lerp from the near-black abyss toward a saturated neon
-  // swamps the far skyline (e.g. 0d1628 → 0c5e68 for cyan); in sRGB it stays a subtle district cast (→ 0b3042).
+  // Perceptual (sRGB-space) blend: a linear-space lerp from the near-black abyss toward a saturated neon swamps the
+  // far skyline (a cyan district went 0d1628 → 0c5e68); in sRGB it stays a subtle district cast.
   out.convertLinearToSRGB();
   _sectorTint.setHex(p0).convertLinearToSRGB();
   return out.lerp(_sectorTint, SECTOR_FOG_TINT).convertSRGBToLinear();
@@ -913,7 +916,7 @@ export class Renderer {
   }
 
   /**
-   * 12A-4 sector-tinted aerial perspective: scene fog = COLORS.FOG_ABYSS lerped 12 % toward `palette[0]`.
+   * 12A-4 sector-tinted aerial perspective: scene fog = COLORS.FOG_ABYSS blended SECTOR_FOG_TINT toward `palette[0]`.
    * Returns the live fog colour object (pass it to CityBuilder.setSkyHorizon). Zero allocations.
    */
   setSectorAtmosphere(palette: readonly number[]): THREE.Color {

@@ -10,8 +10,8 @@ import * as THREE from 'three';
 import { COLORS, RENDER } from '../src/config/constants';
 import { SECTORS, defaultSave, sanitizeSave } from '../src/config/skills';
 import { VEHICLE_DETAIL, generateVehicleDetailSet, type PbrTextureSet, type ProceduralTextureLibrary } from '../src/engine/ProceduralTextures';
-import { KineticPostFXShader, anamorphicStrength, sectorFogColor } from '../src/engine/Renderer';
-import { AD_HUES, CityBuilder, type MegaBillboardRecord, type SectorLayout } from '../src/world/CityBuilder';
+import { KineticPostFXShader, SECTOR_FOG_TINT, anamorphicStrength, sectorFogColor } from '../src/engine/Renderer';
+import { AD_HUES, CityBuilder, MEGA_REFL, megaRibbonMask, type MegaBillboardRecord, type SectorLayout } from '../src/world/CityBuilder';
 
 function mockPbr(): Required<PbrTextureSet> {
   return { map: new THREE.Texture(), roughnessMap: new THREE.Texture(), normalMap: new THREE.Texture(), emissiveMap: new THREE.Texture() };
@@ -73,33 +73,47 @@ function probes(L: SectorLayout): THREE.Vector3[] {
 // =============================================================================================
 // 1. Billboard reflection selector across 5 sectors × Loops 0..2
 // =============================================================================================
-/** Oracle screen list: pieces sharing a `group` merged into one screen (area-weighted centre, summed normal). */
-interface Screen { idx: number[]; x: number; y: number; z: number; nx: number; nz: number; two: boolean; cell: number }
+/**
+ * 12A-Fix §A1 oracle pool: one entry per physical planar screen. AVENUE / PERIMETER / BLADE records map 1:1; CORNER
+ * records merge per (group, arm) over their stacked tiers (vertical span over the eligible tiers, idx[0] = lowest tier).
+ * Two-sided = BLADE only.
+ */
+interface Screen {
+  idx: number[]; x: number; y: number; z: number; hw: number; hh: number; y0: number; y1: number;
+  nx: number; nz: number; two: boolean; cell: number; kind: MegaBillboardRecord['kind']; group: number;
+}
 function screens(L: SectorLayout): Screen[] {
   const out: Screen[] = [];
-  const byGroup = new Map<number, Screen & { a: number }>();
+  const arms = new Map<string, Screen>();
   L.megaBillboards.forEach((r, i) => {
     if (!eligible(r)) return;
-    const a = Math.max(1e-3, r.w * r.h);
-    const g = r.group >= 0 ? byGroup.get(r.group) : undefined;
-    if (g) {
-      const t = g.a + a;
-      g.x = (g.x * g.a + r.x * a) / t; g.y = (g.y * g.a + r.y * a) / t; g.z = (g.z * g.a + r.z * a) / t;
-      const r0 = L.megaBillboards[g.idx[0]];
-      g.a = t; g.nx += r.nx; g.nz += r.nz; g.two ||= r.kind === 'BLADE' || r.nx * r0.nx + r.nz * r0.nz < Math.SQRT1_2; g.idx.push(i);
+    const key = r.kind === 'CORNER' ? `${r.group}:${r.nx}:${r.nz}` : '';
+    const arm = key ? arms.get(key) : undefined;
+    if (arm) {
+      arm.y0 = Math.min(arm.y0, r.y - r.h / 2);
+      arm.y1 = Math.max(arm.y1, r.y + r.h / 2);
+      if (r.y < L.megaBillboards[arm.idx[0]].y) arm.idx.unshift(i);
+      else arm.idx.push(i);
       return;
     }
-    const sc = { idx: [i], x: r.x, y: r.y, z: r.z, nx: r.nx, nz: r.nz, two: r.kind === 'BLADE', cell: r.cell, a };
-    if (r.group >= 0) byGroup.set(r.group, sc);
+    const sc: Screen = {
+      idx: [i], x: r.x, y: r.y, z: r.z, hw: r.w / 2, hh: r.h / 2, y0: r.y - r.h / 2, y1: r.y + r.h / 2,
+      nx: r.nx, nz: r.nz, two: r.kind === 'BLADE', cell: r.cell, kind: r.kind, group: r.group,
+    };
+    if (key) arms.set(key, sc);
     out.push(sc);
   });
-  for (const sc of out) { const l = Math.hypot(sc.nx, sc.nz) || 1; sc.nx /= l; sc.nz /= l; }
+  for (const sc of out) {
+    sc.y = (sc.y0 + sc.y1) / 2;
+    sc.hh = (sc.y1 - sc.y0) / 2;
+  }
   return out;
 }
 
-test('12A-2 nearest-8 Mega-Billboard selector: ≤ 8, within 90 m, facing, one slot per screen group, exact nearest set, AD_HUES colours', () => {
+test('12A-2 nearest-8 Mega-Billboard selector: ≤ 8, within 90 m, facing, one entry per planar screen (CORNER ≤ 2 arms), exact nearest set, AD_HUES colours', () => {
   const col = new THREE.Color();
   let selectedTotal = 0;
+  let cornerArmPairs = 0;
   for (let s = 1; s <= SECTORS.length; s++) {
     for (let loop = 0; loop <= 2; loop++) {
       const L = CITY.buildSector(s, loop);
@@ -115,28 +129,42 @@ test('12A-2 nearest-8 Mega-Billboard selector: ≤ 8, within 90 m, facing, one s
           .sort((a, b) => a.d - b.d);
         assert.equal(n, Math.min(8, cand.length), `S${s} L${loop}: selected count equals the oracle`);
         const kth = n > 0 ? cand[n - 1].d : 0;
-        const groups = new Set<number>();
+        const used = new Set<Screen>();
+        const cornerSlots = new Map<number, number[]>();
         for (let k = 0; k < n; k++) {
           const idx = CITY.megaReflSrc[k];
-          const sc = scr.find((o) => o.idx.includes(idx));
-          assert.ok(sc, `S${s} L${loop}: slot ${k} maps to an eligible screen (no RING / y > 42 m)`);
-          assert.equal(sc!.idx[0], idx, 'slot source = first piece of its screen');
-          assert.ok(!groups.has(sc!.idx[0]), 'one slot per screen (L-corner halves never stack)');
-          groups.add(sc!.idx[0]);
+          const hits = scr.filter((o) => o.idx.includes(idx));
+          assert.equal(hits.length, 1, `S${s} L${loop}: slot ${k} maps to exactly one oracle screen (no RING / y > 42 m)`);
+          const sc = hits[0];
+          assert.equal(idx, sc.idx[0], 'megaReflSrc = the screen\'s first (lowest-tier) record');
+          assert.ok(!used.has(sc), 'no oracle screen appears twice');
+          used.add(sc);
           const p = CITY.uMegaReflPos.value[k];
-          assert.ok(Math.hypot(p.x - sc!.x, p.y - sc!.y, p.z - sc!.z) < 1e-3, 'slot position = screen centre');
+          const c = CITY.uMegaReflCol.value[k];
+          assert.ok(Math.abs(p.x - sc.x) < 1e-3 && Math.abs(p.y - sc.y) < 1e-3 && Math.abs(p.z - sc.z) < 1e-3, 'slot position = screen centre');
+          assert.ok(Math.abs(p.w - sc.hw) < 1e-3, 'uMegaReflPos.w = half-width');
+          assert.ok(Math.abs(c.w - sc.hh) < 1e-3, 'uMegaReflCol.w = half-height (merged tier span for CORNER arms)');
           const d = Math.hypot(p.x - cam.x, p.y - cam.y, p.z - cam.z);
           assert.ok(d <= MEGA_RANGE_M + 1e-3, 'within 90 m');
           assert.ok(d <= kth + 1e-3, 'one of the nearest 8');
           const nr = CITY.uMegaReflNrm.value[k];
+          assert.equal(nr.z > 0.5, sc.kind === 'BLADE', 'two-sided = BLADE only');
+          assert.ok(Math.abs(nr.x - sc.nx) < 1e-3 && Math.abs(nr.y - sc.nz) < 1e-3, 'real outward normal (no merged diagonal)');
           assert.ok(nr.z > 0.5 || (cam.x - p.x) * nr.x + (cam.z - p.z) * nr.y >= -1e-3, 'one-sided screens face the camera');
-          assert.ok(p.w > 0 && CITY.uMegaReflCol.value[k].w > 0, 'half-width / half-height > 0');
+          if (sc.kind === 'CORNER') cornerSlots.set(sc.group, [...(cornerSlots.get(sc.group) ?? []), k]);
           // Colour = linear AD_HUES[cell] × intensity: same chromaticity.
-          col.setHex(AD_HUES[sc!.cell]);
-          const c = CITY.uMegaReflCol.value[k];
+          col.setHex(AD_HUES[sc.cell]);
           const kx = c.x / Math.max(col.r, 1e-6);
           for (const [a, b] of [[c.y, col.g], [c.z, col.b]] as const) {
-            if (b > 0.02) assert.ok(Math.abs(a / b - kx) / kx < 0.02, `S${s}: slot ${k} colour resolves via AD_HUES[${sc!.cell}]`);
+            if (b > 0.02) assert.ok(Math.abs(a / b - kx) / kx < 0.02, `S${s}: slot ${k} colour resolves via AD_HUES[${sc.cell}]`);
+          }
+        }
+        for (const ks of cornerSlots.values()) {
+          assert.ok(ks.length <= 2, 'a CORNER group occupies at most 2 slots (one per arm)');
+          if (ks.length === 2) {
+            const [a, b] = ks.map((k) => CITY.uMegaReflNrm.value[k]);
+            assert.ok(Math.abs(a.x - b.x) + Math.abs(a.y - b.y) > 1e-3, 'the two arms of a CORNER have different normals');
+            cornerArmPairs++;
           }
         }
         selectedTotal += n;
@@ -144,6 +172,56 @@ test('12A-2 nearest-8 Mega-Billboard selector: ≤ 8, within 90 m, facing, one s
     }
   }
   assert.ok(selectedTotal > 0, 'billboards are actually selected somewhere');
+  assert.ok(cornerArmPairs > 0, `both arms of a CORNER selected together somewhere (${cornerArmPairs})`);
+});
+
+test('12A-Fix normal convention: every non-BLADE screen backs onto a BUILDING collider at its own height and faces open air', () => {
+  let checked = 0;
+  const inside = (cs: readonly { min: THREE.Vector3; max: THREE.Vector3 }[], x: number, y: number, z: number): boolean =>
+    cs.some((c) => x >= c.min.x && x <= c.max.x && y >= c.min.y && y <= c.max.y && z >= c.min.z && z <= c.max.z);
+  for (let s = 1; s <= SECTORS.length; s++) {
+    for (let loop = 0; loop <= 2; loop++) {
+      const L = CITY.buildSector(s, loop);
+      const bld = L.colliders.filter((c) => c.kind === 'BUILDING');
+      for (const r of L.megaBillboards) {
+        if (r.kind === 'BLADE' || r.kind === 'RING') continue;
+        assert.ok(inside(bld, r.x - 2 * r.nx, r.y, r.z - 2 * r.nz), `S${s} L${loop} ${r.kind} (${r.x.toFixed(1)}, ${r.y.toFixed(1)}, ${r.z.toFixed(1)}): wall behind the screen`);
+        assert.ok(!inside(bld, r.x + 2 * r.nx, r.y, r.z + 2 * r.nz), `S${s} L${loop} ${r.kind}: open air in front of the screen`);
+        checked++;
+      }
+    }
+  }
+  assert.ok(checked > 100, `${checked} screens checked`);
+});
+
+test('12A-Fix megaRibbonMask: TS mirror of the shader ray → rectangle test (width-tight, upward-only, one-sided, vertical bounds)', () => {
+  const C = new THREE.Vector3(0, 10, 0);
+  const HW = 8;
+  const HH = 6;
+  const R = 0.2;
+  const aim = (from: THREE.Vector3, x: number, y: number, z: number): THREE.Vector3 => new THREE.Vector3(x - from.x, y - from.y, z - from.z);
+  const F = new THREE.Vector3(0, 0, 40);
+  // (a) straight at the centre.
+  assert.ok(megaRibbonMask(F, aim(F, 0, 10, 0), C, 0, 1, HW, HH, false, R) >= 0.9, '(a) centre hit');
+  // (b) beyond the soft horizontal edge.
+  const rough = Math.min(1, Math.max(0, (R - 0.14) / 0.28));
+  const softUMax = 0.12 + HW * 0.06 + 41 * (0.004 + 0.016 * rough * rough * (3 - 2 * rough));
+  assert.ok(megaRibbonMask(F, aim(F, HW + 2 + softUMax, 10, 0), C, 0, 1, HW, HH, false, R) <= 0.02, '(b) wider than the screen → 0');
+  assert.ok(megaRibbonMask(F, aim(F, HW + 3.5, 10, 0), C, 0, 1, HW, HH, false, R) <= 0.02, '(b) 3.5 m past the edge → 0');
+  // (c) rays that do not leave the asphalt upward.
+  assert.equal(megaRibbonMask(F, new THREE.Vector3(0, 0.01, -1), C, 0, 1, HW, HH, false, R), 0, '(c) flat ray');
+  assert.equal(megaRibbonMask(F, new THREE.Vector3(0, -0.5, -1), C, 0, 1, HW, HH, false, R), 0, '(c) downward ray');
+  // (d) behind a one-sided screen; two-sided accepts it.
+  const B = new THREE.Vector3(0, 0, -40);
+  assert.equal(megaRibbonMask(B, aim(B, 0, 10, 0), C, 0, 1, HW, HH, false, R), 0, '(d) behind one-sided');
+  assert.ok(megaRibbonMask(B, aim(B, 0, 10, 0), C, 0, 1, HW, HH, true, R) >= 0.9, '(d) two-sided from behind');
+  // (e) vertical bounds: soft tail above the top edge, hard cut well below the bottom edge.
+  const up = megaRibbonMask(F, aim(F, 0, 10 + HH + 0.1 * HH, 0), C, 0, 1, HW, HH, false, R);
+  assert.ok(up > 0 && up < 1, `(e) just above the top edge is partial (${up.toFixed(3)})`);
+  assert.equal(megaRibbonMask(F, aim(F, 0, 10 - HH - 3, 0), C, 0, 1, HW, HH, false, R), 0, '(e) 3 m below the bottom edge → 0');
+  // Zero allocation: scalar-only body.
+  const fnSrc = CITY_SRC.slice(CITY_SRC.indexOf('export function megaRibbonMask('), CITY_SRC.indexOf('\n}\n', CITY_SRC.indexOf('export function megaRibbonMask(')));
+  assert.doesNotMatch(fnSrc, /new [A-Z]|\.clone\(\)|\[\]/, 'megaRibbonMask allocates nothing');
 });
 
 test('12A-2 reflection gate: LOW quality and lowLatency both force uMegaReflEnabled = 0 (uniform toggle, no recompile)', () => {
@@ -171,6 +249,12 @@ test('12A-2 road shader: world normal via transformNormalByInverseViewMatrix, ga
   assert.match(road, /uMegaReflNrm\[i\]/, 'per-fragment front-of-screen test');
   assert.match(road, /smoothstep\(3\.0, 8\.0, cameraPosition\.y - vCityWorld\.y\)/, 'street-level camera-height fade');
   assert.doesNotMatch(road, /sRipGrad/);
+  // 12A-Fix A2: analytic ray → screen-rectangle test replaces the broad alignY / pow lobe.
+  assert.ok(road.includes('float t = dot(toB.xz, nB) / den;'), 'ray → screen-plane intersection');
+  assert.ok(road.includes('sR.y > 0.02'), 'upward rays only');
+  assert.ok(!road.includes('pow(alignY') && !road.includes('sR.y * 0.35'), 'old anisotropic lobe removed');
+  assert.ok(road.includes("'strand-road-v16'") || CITY_SRC.includes("'strand-road-v16'"), 'road cache key bumped');
+  assert.ok(MEGA_REFL.INTENSITY <= 2.0, `MEGA_REFL.INTENSITY ${MEGA_REFL.INTENSITY} ≤ 2.0`);
   assert.doesNotMatch(CITY_SRC, /[^a-zA-Z_.]hash\(/, 'no undefined GLSL hash()');
   const upd = methodSrc(CITY_SRC, '  update(simTime: number, cameraPos: THREE.Vector3)');
   assert.doesNotMatch(upd, /new [A-Z]|\.clone\(\)|\[\]|=>/, 'update() allocates nothing');
@@ -273,9 +357,9 @@ test('12A-4 sky horizon matches scene fog after setSectorAtmosphere (per sector 
     assert.notEqual(CITY.skyHorizon, fog, 'copied, not aliased');
     seen.add(fog.getHexString());
     firsts.add(L.stats.palette[0]);
-    // 12 % of palette[0] blended perceptually (sRGB space) into FOG_ABYSS (sectors sharing palette[0] share the tint).
-    const want = new THREE.Color(COLORS.FOG_ABYSS).convertLinearToSRGB().lerp(new THREE.Color(L.stats.palette[0]).convertLinearToSRGB(), 0.12).convertSRGBToLinear();
-    assert.ok(Math.abs(want.r - fog.r) + Math.abs(want.g - fog.g) + Math.abs(want.b - fog.b) < 1e-6, `S${s}: fog = mix(FOG_ABYSS, palette[0], 0.12)`);
+    // SECTOR_FOG_TINT of palette[0] blended perceptually (sRGB space) into FOG_ABYSS (sectors sharing palette[0] share the tint).
+    const want = new THREE.Color(COLORS.FOG_ABYSS).convertLinearToSRGB().lerp(new THREE.Color(L.stats.palette[0]).convertLinearToSRGB(), SECTOR_FOG_TINT).convertSRGBToLinear();
+    assert.ok(Math.abs(want.r - fog.r) + Math.abs(want.g - fog.g) + Math.abs(want.b - fog.b) < 1e-6, `S${s}: fog = mix(FOG_ABYSS, palette[0], ${SECTOR_FOG_TINT})`);
   }
   assert.equal(seen.size, firsts.size, 'one atmosphere tint per distinct district key colour');
   // main.ts wiring: one PMREM bake per sector change, fog → sky horizon, ribbons follow lowLatency, sharpen applied.
