@@ -160,7 +160,8 @@ The camera pose is applied in `tick` right after the existing camera update (`ma
 - `wetStreakOff`:
   - change the streak gate at `~1101` to also require `uStreakGain > 0.0`. This is a uniform branch whose output is identical when the gain is 1.
   - The toggle sets `fxDebug.streak` (`~1480`) to 0.
-  - Keep this compatible with the 12D-1b signature change of `strandCityLights`.
+  - The streak gate tests `rough` again: the 6-argument `strandCityLights(P, N, V, albedo, rough, metal)` is restored by 12D-2 §2.0. The new gate is `N.y > 0.75 && rough < STREAK_MAX_ROUGHNESS && uStreakGain > 0.0`.
+  - All `~line` references here use `b25085e` numbering. Re-derive them after the 12D-2 edits.
 - **No fog toggle.** Height fog is about 10 ALU, and the cone/halo meshes are already in the mesh list: `LampCones`, `CarLightPools`, `Searchlights`, `SteamMist`, `LampHalos`, `AnchorHalos`.
 
 **Scope per view.** To keep the run time near **8–10 min** at 60 Hz:
@@ -247,7 +248,7 @@ A separate `user-data-dir` forces a new instance, because flags are ignored if C
 **Gate:**
 - Build and tests 100 %.
 - Gate P.
-- A normal (non-bench) S4 HIGH frame is pixel-identical to `b25085e` + 12D-1b + 12D-2 except where the debug gates are inactive. Prove it with a same-pose `toDataURL` diff at frozen clocks: mean |Δ| < 0.5.
+- A normal (non-bench) S4 HIGH frame is pixel-identical to the 12D-2 commit with every debug gate inactive. Prove it with a same-pose `toDataURL` diff at frozen clocks: mean |Δ| < 0.5.
 - `strand-auditor` pass.
 
 **Commit title:** `Phase 12E-1a: uncapped GPU profiler (views × toggles, layer-safe hiding, P3 boss pin), bench schema v2 (run-level refresh, cpu ms, texture deltas) (+0 calls)`
