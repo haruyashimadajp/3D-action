@@ -23,6 +23,7 @@ import {
   RENDER,
   SHAKE,
   DEG2RAD,
+  HITSTOP,
   type HitstopDef,
   type ShakeDef,
   type QualityPreset,
@@ -52,6 +53,7 @@ import {
   rollSkillChoices,
   skillValue,
   skillValue2,
+  type EnemyKind,
   type EnergyColorId,
   type ModifierId,
   type RunStats,
@@ -60,16 +62,36 @@ import {
   type SkillId,
   type SkillLevels,
 } from './config/skills';
-import { GUNS } from './config/weapons';
+import { GRAPPLE, GUNS } from './config/weapons';
 import { AudioEngine } from './engine/AudioEngine';
-import { Renderer } from './engine/Renderer';
+import { Renderer, type RendererWarmUp } from './engine/Renderer';
+import {
+  BENCH_BOSS_AT_S,
+  BENCH_FIRE_EVERY_S,
+  BENCH_FIRE_MAX_M,
+  BENCH_FIRE_MIN_M,
+  BENCH_FRAME_CAP,
+  BENCH_LIGHTNING_EVERY_S,
+  BENCH_RECORD_S,
+  BENCH_SCHEMA,
+  BENCH_SECTORS,
+  BENCH_SETTLE_S,
+  FrameRecorder,
+  GpuTimer,
+  benchCommit,
+  gpuStrings,
+  sectorResult,
+  showBenchPanel,
+  type BenchResult,
+  type BenchSectorResult,
+} from './engine/Bench';
 import { getProceduralTextures } from './engine/ProceduralTextures';
 import { InputManager } from './engine/InputManager';
 import { CityBuilder, type LightningSample, type SectorLayout, blimpPose, lightningAt } from './world/CityBuilder';
 import { queryIndoor, type IndoorResult } from './world/IndoorQuery';
 import { ThunderScheduler } from './world/CityAtmosphere';
 import { PhysicsWorld, createRayHit, createTargetHit, type HitboxTarget } from './world/PhysicsWorld';
-import { EffectsPool, BURST, type ProjectileImpact, type ProjectileOwner, type ProjectileSpec } from './entities/EffectsPool';
+import { EffectsPool, BURST, DEBRIS_SURFACE, type ProjectileImpact, type ProjectileOwner, type ProjectileSpec } from './entities/EffectsPool';
 import { EnemyManager, RICOCHET_TAG, type HitMarkerKind, type KillInfo, type RadarEnemySample } from './entities/EnemyManager';
 import { PlayerController } from './player/PlayerController';
 import { EquipmentManager } from './player/EquipmentManager';
@@ -98,9 +120,12 @@ export class GameClock {
   /** Accumulated real time (s). */
   realTime = 0;
 
+  /** 12D-1a `?bench=1`: the scripted run never changes sim speed (hit-stop requests are ignored). */
+  hitstopDisabled = false;
+
   /** Starts / extends a hitstop; the strongest (lowest scale) wins while overlapping. */
   hitstop(def: HitstopDef): void {
-    if (def.durationMs <= 0) return;
+    if (def.durationMs <= 0 || this.hitstopDisabled) return;
     if (this.hitstopRemainingMs <= 0 || def.timeScale <= this.hitstopScale) {
       // A weaker hitstop that would outlast the new stronger one keeps running underneath it: the stronger one
       // only lasts its own duration, then the weaker window resumes for whatever is left of it.
@@ -365,6 +390,47 @@ const UP = new THREE.Vector3(0, 1, 0);
 const _trkPos = Array.from({ length: HUD_MAX_TRACKS }, () => new THREE.Vector3());
 const _trkBoss = new Uint8Array(HUD_MAX_TRACKS);
 const _rangeHit = createRayHit();
+// 12D-1a debug catalogue / bench scratch (debug-only and bench-only paths; allocation-free when they run).
+const _dbgP = new THREE.Vector3();
+const _dbgF = new THREE.Vector3();
+const _dbgR = new THREE.Vector3();
+const _dbgU = new THREE.Vector3();
+const _dbgV = new THREE.Vector3();
+const _dbgS = new THREE.Vector3();
+const _dbgDown = new THREE.Vector3(0, -1, 0);
+const _dbgHit = createRayHit();
+const _dbgImpact: ProjectileImpact = {
+  owner: 'PLAYER',
+  tag: 1,
+  pierce: false,
+  damage: 0,
+  headMultiplier: 1,
+  shieldMultiplier: 1,
+  point: new THREE.Vector3(),
+  normal: new THREE.Vector3(0, 1, 0),
+  direction: new THREE.Vector3(0, 0, -1),
+  kind: null,
+  target: null,
+  region: 'BODY',
+  travelled: 0,
+};
+/** Humanoid + drone kinds the catalogue kills once each (VALKYRIE is handled by the S5 boss entries). */
+const DBG_DEATH_KINDS: readonly EnemyKind[] = ['ENFORCER', 'AEGIS', 'VEIL', 'PHANTOM', 'DRONE'];
+/** 12D-1a: one visual one-shot of the debug catalogue; `bench` = safe for ?bench=1 (no sim-speed change, no black frame). */
+interface FxEntry {
+  readonly name: string;
+  readonly bench: boolean;
+  /** `p` = point 6–20 m ahead of the camera, `f` = camera forward (both scratch; read only). */
+  readonly fire: (p: THREE.Vector3, f: THREE.Vector3) => void;
+  /** debugFireAllEffects: fire this long after the others (s) — e.g. wings after the phase-2 shift was processed. */
+  readonly delayS?: number;
+}
+/** 12D-1a pause hint while a define-changing settings warm-up is in flight / the normal resume hint (index.html). */
+const PAUSE_HINT_CALIBRATING = 'CALIBRATING…';
+const PAUSE_HINT_RESUME = 'CLICK TO RESUME';
+/** debugFireAllEffects window (s): delayed entries fire inside it; the emulated death glitch ends with it. */
+const DEBUG_FX_WINDOW_S = 1;
+type BenchPhase = 'WARMING' | 'SETTLE' | 'RECORD' | 'DONE';
 const _rangeTargetHit = createTargetHit();
 const _radarTargets: RadarEnemySample[] = Array.from({ length: HUD_MAX_RADAR }, () => ({
   id: 0,
@@ -497,6 +563,37 @@ class App {
   /** 5A-5: the pause overlay is the light "PROTOCOL INSTALLED — CLICK TO DEPLOY" variant. */
   private pauseMini = false;
   private lastVolumeTick = -1;
+  // --- 12D-1a program warm-up ---
+  /** Sector transition held (fader on, transitionT frozen) until the new district's programs are warm. */
+  private transitionWarming = false;
+  /** In-flight warm-up after a define-changing setting (quality / shadows / low latency); resume waits for it. */
+  private settingsWarm: Promise<unknown> | null = null;
+  /** A resume is already waiting for `settingsWarm` (one continuation only). */
+  private resumeWaiting = false;
+  /** Last completed warm-up (debug / bench report). */
+  lastWarmUp: RendererWarmUp | null = null;
+  // --- 12D-1a debug catalogue (`?debug=1`) and `?bench=1` ---
+  private fxCatalogue: FxEntry[] | null = null;
+  /** Delayed catalogue entries already fired in the current debugFireAllEffects window. */
+  private fxDelayedDone: Uint8Array | null = null;
+  /** Seconds left of the debugFireAllEffects window (visual states switched off half-way). */
+  private debugFxT = -1;
+  private readonly benchMode: boolean;
+  private benchPhase: BenchPhase = 'DONE';
+  private benchSector = 0;
+  private benchT = 0;
+  private benchNextFire = 0;
+  private benchNextLightning = 0;
+  private benchFireCursor = 0;
+  private benchBossPlaced = false;
+  private benchProgramsStart = 0;
+  private benchWarmMs = 0;
+  private benchStartMs = 0;
+  private benchRec: FrameRecorder | null = null;
+  private benchScratch: Float32Array | null = null;
+  private benchGpu: GpuTimer | null = null;
+  private readonly benchResults: BenchSectorResult[] = [];
+  private readonly benchPropSeen = new Set<number>();
 
   /** Debug-only frozen camera pose from `?view=x,y,z,yawDeg,pitchDeg` or `?view=spawn` (title screen). */
   private readonly fixedView: { pos: THREE.Vector3; yaw: number; pitch: number } | null;
@@ -511,7 +608,9 @@ class App {
   constructor(container: HTMLElement) {
     this.renderer = new Renderer(container);
     const params = new URLSearchParams(window.location.search);
-    const q = params.get('quality')?.toUpperCase();
+    // 12D-1a: `?bench=1` runs the scripted benchmark (quality from `?quality=`, default HIGH).
+    this.benchMode = params.get('bench') === '1';
+    const q = params.get('quality')?.toUpperCase() ?? (this.benchMode ? 'HIGH' : undefined);
     this.qualityOverride = !!q && q in QUALITY_PRESETS;
     if (this.qualityOverride) this.renderer.setQuality(q as QualityPreset);
     const flt = params.get('filter')?.toUpperCase() as ScreenFilterId | undefined;
@@ -737,7 +836,8 @@ class App {
       autoHide: true,
     };
 
-    this.startSector = clamp(parseInt(params.get('sector') ?? '1', 10) || 1, 1, SECTORS.length);
+    // 12D-1a: the bench always deploys into its first district (its own sector list follows).
+    this.startSector = this.benchMode ? BENCH_SECTORS[0] : clamp(parseInt(params.get('sector') ?? '1', 10) || 1, 1, SECTORS.length);
     this.sectorIndex = this.startSector;
     this.layout = this.buildSector(this.sectorIndex);
     this.debugGate = params.get('gate') === '1';
@@ -824,7 +924,7 @@ class App {
     });
     this.bindPhotoMode();
     this.input.onPointerLockChange((locked) => {
-      if (locked && this.state === 'PAUSED') this.setState('PLAYING');
+      if (locked && this.state === 'PAUSED') this.resumeAfterWarmUp();
       else if (!locked && this.state === 'PLAYING') this.setState('PAUSED');
     });
     // 5A-2: a hidden tab suspends all audio; returning resumes it (the world bus stays muted while paused).
@@ -896,6 +996,14 @@ class App {
   private onSettingChanged(key: keyof SaveSettings): void {
     this.applySetting(key);
     this.store.write();
+    // 12D-1a: settings that change shader defines re-warm the programs while the settings UI is open.
+    if (key === 'quality' || key === 'shadows' || key === 'lowLatency') {
+      const w = this.warmUp();
+      this.settingsWarm = w;
+      void w.then(() => {
+        if (this.settingsWarm === w) this.settingsWarm = null;
+      });
+    }
     if (key === 'filter' || key === 'shadows') {
       // 10A-4: immediate 1-frame live preview in Pause / Title Settings when switching screen filter or shadows.
       this.renderer.updateShadowFocus(this.renderer.camera.position);
@@ -987,7 +1095,8 @@ class App {
     this.state = s;
     const playing = s === 'PLAYING';
     if (s !== 'PAUSED') this.pauseMini = false;
-    this.input.gameplayEnabled = playing;
+    // 12D-1a: the scripted benchmark plays with gameplay input off (camera on the cinematic path).
+    this.input.gameplayEnabled = playing && !this.benchMode;
     // 5A-4: nothing pressed on the title / pause / modal screens leaks into the first frame of play.
     if (playing) this.input.clearActions();
     this.input.setUnloadGuard(s !== 'TITLE');
@@ -1225,11 +1334,483 @@ class App {
     this.flow.reset();
     this.stats = createRunStats(1);
     this.hud.clearFlowLog();
-    if (this.sectorIndex !== this.startSector || this.layout.loop !== 0) this.buildSector(this.startSector);
+    if (this.sectorIndex !== this.startSector || this.layout.loop !== 0) {
+      // 12D-1a: a rebuild is held behind the fader until its programs are warm (play starts after).
+      void this.rebuildWarm(this.startSector).then(() => {
+        this.showSectorBanner();
+        this.setState('PLAYING');
+        if (!this.benchMode) this.input.requestPointerLock();
+      });
+      return;
+    }
     this.spawnPlayer();
     this.showSectorBanner();
+    if (this.settingsWarm) {
+      // 12D-1a: a quality / shadows change from the title drawer is still compiling — wait on the light
+      // "CLICK TO DEPLOY" overlay; the pointer-lock resume goes through resumeAfterWarmUp (CALIBRATING…).
+      this.pauseMini = true;
+      this.setState('PAUSED');
+      this.input.requestPointerLock();
+      return;
+    }
     this.setState('PLAYING');
-    this.input.requestPointerLock();
+    if (!this.benchMode) this.input.requestPointerLock();
+  }
+
+  /**
+   * 12D-1a: fader on → build `index` → spawn → await warm-up → fader off. The state stays TRANSITION (no gameplay,
+   * frozen sim) until the returned promise resolves; the caller then starts play.
+   */
+  private async rebuildWarm(index: number): Promise<void> {
+    const fader = document.getElementById('fader');
+    fader?.classList.add('on');
+    this.setState('TRANSITION');
+    this.transitionT = -1;
+    this.buildSector(index);
+    this.updateSectorLabel();
+    this.spawnPlayer();
+    await this.warmUp();
+    fader?.classList.remove('on');
+  }
+
+  /** 12D-1a: warm every program of the current scenes (single-flight; never rejects). Logs under `?debug=1`. */
+  warmUp(): Promise<RendererWarmUp | null> {
+    return this.renderer.warmUp().then(
+      (r) => {
+        this.lastWarmUp = r;
+        if (this.debugEl) console.info(`[12D] warm-up: programs ${r.programsBefore} → ${r.programsAfter} in ${r.ms.toFixed(0)} ms (compile ${(r.compileMs ?? 0).toFixed(0)} + settle frame ${(r.settleMs ?? 0).toFixed(0)})`);
+        return r;
+      },
+      (err: unknown) => {
+        console.warn('[12D] warm-up failed', err);
+        return null;
+      },
+    );
+  }
+
+  // =============================================================================================
+  // 12D-1a debug effect catalogue (`?debug=1` Gate W) and `?bench=1`
+  // =============================================================================================
+  get isBench(): boolean {
+    return this.benchMode;
+  }
+
+  /**
+   * Gate W (`?debug=1` only): fires every visual one-shot once, 6–20 m ahead of the camera — impacts / bursts of
+   * every kind, debris of every surface + glass, prop-break profiles, glass, door breach + boot kick, a death of
+   * each humanoid kind and a drone, armour strip + endo hit, shield break, VALKYRIE wing break + phase 2 (S5),
+   * sky lightning, gun fire / muzzle flashes / empty magazine, grapple fire → latch ring → whip, and the BT /
+   * critical / death-glitch post states plus a hit-stop. Programs after this must equal the warm-up count.
+   */
+  debugFireAllEffects(): void {
+    if (!this.debugEl) return;
+    const cat = this.fxCatalogue ?? (this.fxCatalogue = this.buildFxCatalogue());
+    const done = this.fxDelayedDone ?? (this.fxDelayedDone = new Uint8Array(cat.length));
+    done.fill(0);
+    for (let i = 0; i < cat.length; i++) {
+      if (cat[i].delayS) continue;
+      this.fxPointAhead(i, _dbgP);
+      cat[i].fire(_dbgP, _dbgF);
+    }
+    this.debugFxT = DEBUG_FX_WINDOW_S;
+  }
+
+  /** Point `BENCH_FIRE_MIN_M … BENCH_FIRE_MAX_M` ahead of the camera, golden-ratio spaced by `k`. */
+  private fxPointAhead(k: number, out: THREE.Vector3): THREE.Vector3 {
+    const cam = this.renderer.camera;
+    cam.getWorldDirection(_dbgF);
+    const d = BENCH_FIRE_MIN_M + ((k * 0.618034) % 1) * (BENCH_FIRE_MAX_M - BENCH_FIRE_MIN_M);
+    return out.copy(cam.position).addScaledVector(_dbgF, d);
+  }
+
+  /** Ground (or deck / roof) below `p` → `out`; falls back to the player's feet height. */
+  private fxGround(p: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 {
+    _dbgV.copy(p);
+    _dbgV.y += 2;
+    this.physics.raycast(_dbgV, _dbgDown, 80, _dbgHit);
+    if (_dbgHit.hit) return out.copy(_dbgHit.point);
+    return out.set(p.x, this.player.position.y, p.z);
+  }
+
+  /** Spawns `kind` on the ground at `p` (debug helpers); returns its debugState index or −1. */
+  private fxSpawnAt(kind: EnemyKind, p: THREE.Vector3): number {
+    const i = this.enemies.debugSpawn(kind);
+    if (i < 0) return -1;
+    this.fxGround(p, _dbgS);
+    this.enemies.debugPlace(i, _dbgS.x, kind === 'DRONE' ? _dbgS.y + 3 : _dbgS.y, _dbgS.z, Math.atan2(_dbgF.x, _dbgF.z));
+    return i;
+  }
+
+  /**
+   * Breaks one prop of each not-yet-seen chunk profile (break material × max HP × noise radius — the inputs that
+   * select its debris / sound), at most `max` per call. Numeric keys: no string building.
+   */
+  private fxBreakProps(max: number): void {
+    const d = this.destructibles;
+    let n = 0;
+    for (let i = 0; i < d.propCount && n < max; i++) {
+      if (d.propBroken(i)) continue;
+      const key = d.propMaterial(i).charCodeAt(0) * 100000 + d.propMaxHp(i) * 1000 + Math.round(d.propNoiseRadius(i));
+      if (this.benchPropSeen.has(key)) continue;
+      this.benchPropSeen.add(key);
+      if (d.breakProp(i, null, _dbgF, false)) n++;
+    }
+  }
+
+  private buildFxCatalogue(): FxEntry[] {
+    const cat: FxEntry[] = [];
+    const fx = this.effects;
+    const cam = this.renderer.camera;
+    for (const k of Object.keys(BURST) as (keyof typeof BURST)[]) {
+      cat.push({ name: `burst.${k}`, bench: true, fire: (p) => fx.burst(p, UP, BURST[k]) });
+    }
+    const scorch = (enemy: boolean, sniper: boolean) => (p: THREE.Vector3): void => {
+      _dbgV.copy(p);
+      _dbgV.y += 2;
+      this.physics.raycast(_dbgV, _dbgDown, 80, _dbgHit);
+      if (_dbgHit.hit) fx.addScorch(_dbgHit.point, _dbgHit.normal, enemy, sniper);
+    };
+    cat.push({ name: 'impact.scorch.world', bench: true, fire: scorch(false, false) });
+    cat.push({ name: 'impact.scorch.sniper', bench: true, fire: scorch(false, true) });
+    cat.push({ name: 'impact.scorch.enemy', bench: true, fire: scorch(true, false) });
+    const surfaces: readonly [string, number, boolean, number][] = [
+      ['DEFAULT', DEBRIS_SURFACE.DEFAULT, false, 0x8a8f99],
+      ['MATTE', DEBRIS_SURFACE.MATTE, false, 0x6b5a48],
+      ['PLASTIC', DEBRIS_SURFACE.PLASTIC, false, 0xd0402a],
+      ['METAL', DEBRIS_SURFACE.METAL, false, 0x9aa4b0],
+      ['GLASS', DEBRIS_SURFACE.DEFAULT, true, 0x9fd8ff],
+    ];
+    for (const [nm, surf, glass, col] of surfaces) {
+      cat.push({
+        name: `debris.${nm}`,
+        bench: true,
+        fire: (p, f) => {
+          const floorY = this.fxGround(p, _dbgS).y;
+          for (let j = 0; j < 4; j++) {
+            _dbgV.set(f.x * 2 + (j - 1.5), 3 + j * 0.4, f.z * 2 - (j - 1.5) * 0.5);
+            _dbgU.set(0.16 + j * 0.03, 0.05, 0.12);
+            fx.debris.spawnV(p, _dbgV, _dbgU, col, glass, floorY, -1, 0, surf);
+          }
+        },
+      });
+    }
+    cat.push({ name: 'ring', bench: true, fire: (p) => fx.spawnRing(p, UP, 0x38f8ff, 3, 0.4, 6, 0.45) });
+    const casing = (sniper: boolean) => (p: THREE.Vector3, f: THREE.Vector3): void => {
+      _dbgR.crossVectors(f, UP).normalize();
+      fx.spawnCasing(p, _dbgR, UP, sniper);
+    };
+    cat.push({ name: 'casing.pistol', bench: true, fire: casing(false) });
+    cat.push({ name: 'casing.sniper', bench: true, fire: casing(true) });
+    cat.push({ name: 'barrel.steam', bench: true, fire: (p) => fx.emitBarrelSteam(p) });
+    for (const g of ['PISTOL', 'SNIPER'] as const) {
+      // Muzzle flash on the view model + world muzzle burst (bench-safe: no round leaves the barrel).
+      cat.push({ name: `muzzle.${g}`, bench: true, fire: (p, f) => { this.viewModel.onFire(g); fx.burst(p, f, BURST.MUZZLE); } });
+      // Real fire path (round, tracer, impact). In the bench too: each gun fires at most once per 20 s sector
+      // (the catalogue cycle is longer), so at most two kills — never a district clear.
+      cat.push({ name: `fire.${g}`, bench: true, fire: () => this.equipment.debugFire(g, cam) });
+      cat.push({ name: `empty.${g}`, bench: true, fire: () => this.equipment.debugSetAmmo(g, 0) });
+    }
+    // Grapple fire → latch ring → whip (the player swings, so not in the bench).
+    cat.push({
+      name: 'grapple',
+      bench: false,
+      fire: () => {
+        // Aim at the nearest enabled grapple anchor in range for this one shot (the real snap path latches →
+        // gold ring + cable whip), then restore the view. Falls back to the current aim when none is in range.
+        const pl = this.player;
+        const pitch = pl.pitch;
+        const yaw = pl.yaw;
+        pl.eyePosition(_dbgR);
+        let best = GRAPPLE.RANGE * GRAPPLE.RANGE * 0.8;
+        let found = false;
+        for (const a of this.layout.anchors) {
+          if (!a.enabled) continue;
+          const d2 = a.position.distanceToSquared(_dbgR);
+          if (d2 >= best || d2 < 9) continue;
+          best = d2;
+          _dbgS.copy(a.position).sub(_dbgR);
+          found = true;
+        }
+        if (found) {
+          pl.yaw = Math.atan2(-_dbgS.x, -_dbgS.z);
+          pl.pitch = Math.atan2(_dbgS.y, Math.hypot(_dbgS.x, _dbgS.z));
+        }
+        this.equipment.debugFire('GRAPPLE', cam);
+        pl.pitch = pitch;
+        pl.yaw = yaw;
+      },
+    });
+    cat.push({ name: 'kick.boot', bench: true, fire: () => void this.viewModel.startKick() });
+    cat.push({
+      name: 'door.breach',
+      bench: true,
+      fire: () => {
+        const d = this.destructibles;
+        for (let i = 0; i < d.doorCount; i++) {
+          if (d.doorState(i) !== 'CLOSED') continue;
+          d.breachDoor(i, d.doorInward(i, _dbgV));
+          return;
+        }
+      },
+    });
+    cat.push({
+      name: 'glass.shatter',
+      bench: true,
+      fire: (_p, f) => {
+        const d = this.destructibles;
+        for (let i = 0; i < d.glassCount; i++) {
+          if (d.glassBroken(i)) continue;
+          const g = d.glassSpec(i);
+          if (!g) continue;
+          d.shatterGlass(i, _dbgS.set(g.x, g.y + g.height * 0.5, g.z), f);
+          return;
+        }
+      },
+    });
+    cat.push({
+      name: 'prop.profiles',
+      bench: true,
+      fire: () => {
+        if (!this.benchMode) this.benchPropSeen.clear();
+        this.fxBreakProps(this.benchMode ? 1 : 1e9);
+      },
+    });
+    for (const kind of DBG_DEATH_KINDS) {
+      cat.push({
+        name: `death.${kind}`,
+        bench: true,
+        fire: (p) => {
+          const i = this.fxSpawnAt(kind, p);
+          if (i >= 0) this.enemies.debugDamage(i, 1e6, false, 0);
+        },
+      });
+    }
+    cat.push({
+      name: 'armour.strip+endo',
+      bench: true,
+      fire: (p) => {
+        const i = this.fxSpawnAt('ENFORCER', p);
+        const e = i >= 0 ? this.enemies.debugEnemy(i) : null;
+        if (!e) return;
+        this.enemies.debugDamage(i, e.maxHp * 0.45, false, 1);
+        this.enemies.debugDamage(i, e.maxHp * 0.3, false, 1);
+        this.enemies.debugDamage(i, e.maxHp * 0.05, false, 0);
+      },
+    });
+    cat.push({ name: 'shield.break', bench: true, fire: (p) => this.fxBreakParts(p, true) });
+    cat.push({ name: 'boss.phase2', bench: true, fire: () => this.fxBossPhase2() });
+    cat.push({ name: 'boss.wings', bench: true, delayS: 0.5, fire: (p) => this.fxBreakParts(p, false) });
+    cat.push({ name: 'sky.lightning', bench: true, fire: () => this.city.triggerLightningOverride(Math.random() * Math.PI * 2, 0.45) });
+    const post = this.renderer.postFx;
+    cat.push({ name: 'post.bulletTime', bench: false, fire: () => void (post.bulletTime = 1) });
+    cat.push({ name: 'post.critical', bench: false, fire: () => void (post.critical = 1) });
+    cat.push({
+      name: 'post.deathGlitch',
+      bench: false,
+      fire: () => {
+        post.glitch = 1;
+        post.fade = 0.5;
+      },
+    });
+    cat.push({ name: 'hitstop', bench: false, fire: () => this.clock.hitstop(HITSTOP.BODY_KILL) });
+    return cat;
+  }
+
+  /**
+   * `shield`: breaks an AEGIS shield through the real impact path (spawns an AEGIS at `p` when none has one).
+   * Otherwise (Sector 5): breaks both VALKYRIE wings through the same path.
+   */
+  private fxBreakParts(p: THREE.Vector3, shield: boolean): void {
+    const targets = this.enemies.targets;
+    if (shield) {
+      let has = false;
+      for (let k = 0; k < targets.length && !has; k++) has = targets[k].alive && targets[k].shield === true;
+      if (!has) this.fxSpawnAt('AEGIS', p);
+    }
+    _dbgImpact.damage = 1e5;
+    _dbgImpact.direction.copy(_dbgF);
+    for (let k = 0; k < targets.length; k++) {
+      const t = targets[k];
+      if (!t.alive) continue;
+      const part = t.id & 3;
+      if (shield ? !t.shield : part < 2) continue;
+      _dbgImpact.target = t;
+      _dbgImpact.point.copy(t.bodyCenter);
+      this.enemies.handleImpact(_dbgImpact);
+      if (shield) break;
+    }
+    _dbgImpact.target = null;
+  }
+
+  /** Sector 5: VALKYRIE to 45 % HP — the next boss think shifts her into phase 2 (never a kill; not while downed). */
+  private fxBossPhase2(): void {
+    for (let i = 0; ; i++) {
+      const e = this.enemies.debugEnemy(i);
+      if (!e) break;
+      if (!e.isBoss || !e.alive || e.bossPhase !== 1 || e.hp <= e.maxHp * 0.5) continue;
+      this.enemies.debugDamage(i, e.hp - e.maxHp * 0.45, false, 1);
+      break;
+    }
+  }
+
+  /** `?bench=1`: deploy without pointer lock, then measure each BENCH_SECTORS district through the normal path. */
+  async runBench(): Promise<void> {
+    if (!this.benchMode) return;
+    const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
+    this.player.invulnerable = true;
+    this.clock.hitstopDisabled = true;
+    this.benchGpu = GpuTimer.create(gl);
+    this.renderer.gpuTimer = this.benchGpu;
+    this.benchRec = new FrameRecorder(BENCH_FRAME_CAP);
+    this.benchScratch = new Float32Array(BENCH_FRAME_CAP);
+    this.benchResults.length = 0;
+    this.benchStartMs = performance.now();
+    this.deploy();
+    this.benchSector = 0;
+    await this.benchEnterSector(BENCH_SECTORS[0]);
+  }
+
+  private async benchEnterSector(index: number): Promise<void> {
+    this.benchPhase = 'WARMING';
+    await this.rebuildWarm(index);
+    this.benchWarmMs = this.lastWarmUp ? this.lastWarmUp.ms : 0;
+    this.benchPropSeen.clear();
+    this.showSectorBanner();
+    this.setState('PLAYING');
+    this.benchT = 0;
+    this.benchPhase = 'SETTLE';
+  }
+
+  /** Per frame after tick (bench only): settle → record raw rAF deltas + calls, scripted effects, next sector. */
+  private benchFrame(rawMs: number): void {
+    if (this.benchPhase === 'WARMING') return;
+    const dt = rawMs / 1000;
+    if (this.benchPhase === 'SETTLE') {
+      this.benchT += dt;
+      if (this.benchT < BENCH_SETTLE_S) return;
+      this.benchPhase = 'RECORD';
+      this.benchT = 0;
+      this.benchNextFire = BENCH_FIRE_EVERY_S;
+      this.benchNextLightning = BENCH_LIGHTNING_EVERY_S;
+      this.benchBossPlaced = false;
+      this.benchRec?.reset();
+      this.benchGpu?.resetSamples();
+      this.benchProgramsStart = this.renderer.programCount;
+      return;
+    }
+    const rec = this.benchRec;
+    if (!rec) return;
+    rec.record(rawMs, this.renderer.drawCalls);
+    this.benchT += dt;
+    const cat = this.fxCatalogue ?? (this.fxCatalogue = this.buildFxCatalogue());
+    while (this.benchT >= this.benchNextFire) {
+      this.benchNextFire += BENCH_FIRE_EVERY_S;
+      for (let tries = 0; tries < cat.length; tries++) {
+        const e = cat[this.benchFireCursor++ % cat.length];
+        if (!e.bench) continue;
+        this.fxPointAhead(this.benchFireCursor, _dbgP);
+        e.fire(_dbgP, _dbgF);
+        break;
+      }
+    }
+    if (this.benchT >= this.benchNextLightning) {
+      this.benchNextLightning += BENCH_LIGHTNING_EVERY_S;
+      this.city.triggerLightningOverride(Math.random() * Math.PI * 2, 0.45);
+    }
+    if (!this.benchBossPlaced && this.benchT >= BENCH_BOSS_AT_S && this.layout.sector.bossSummons) {
+      this.benchBossPlaced = true;
+      this.benchPlaceBoss();
+    }
+    if (this.benchT < BENCH_RECORD_S) return;
+    const scratch = this.benchScratch ?? new Float32Array(BENCH_FRAME_CAP);
+    this.benchResults.push(
+      sectorResult(BENCH_SECTORS[this.benchSector], rec, scratch, this.benchProgramsStart, this.renderer.programCount, this.benchWarmMs, this.benchGpu),
+    );
+    this.benchSector++;
+    if (this.benchSector < BENCH_SECTORS.length) {
+      void this.benchEnterSector(BENCH_SECTORS[this.benchSector]);
+      return;
+    }
+    this.benchFinish();
+  }
+
+  /** Sector 5 at t = 5 s: VALKYRIE in view ~24 m ahead of the camera (spawned through the debug helper if absent). */
+  private benchPlaceBoss(): void {
+    let bi = -1;
+    for (let i = 0; ; i++) {
+      const e = this.enemies.debugEnemy(i);
+      if (!e) break;
+      if (e.isBoss && e.alive) {
+        bi = i;
+        break;
+      }
+    }
+    if (bi < 0) bi = this.enemies.debugSpawn('VALKYRIE');
+    if (bi < 0) return;
+    const cam = this.renderer.camera;
+    cam.getWorldDirection(_dbgF);
+    _dbgP.copy(cam.position).addScaledVector(_dbgF, 24);
+    this.enemies.debugPlace(bi, _dbgP.x, Math.max(_dbgP.y, cam.position.y) + 4, _dbgP.z, Math.atan2(-_dbgF.x, -_dbgF.z));
+  }
+
+  private benchFinish(): void {
+    this.benchPhase = 'DONE';
+    this.renderer.gpuTimer = null;
+    const r = this.renderer;
+    const gl = r.renderer.getContext() as WebGL2RenderingContext;
+    const g = gpuStrings(gl);
+    const commit = benchCommit();
+    const result: BenchResult = {
+      schema: BENCH_SCHEMA,
+      commit,
+      env: {
+        userAgent: navigator.userAgent,
+        gpuRenderer: g.renderer,
+        gpuVendor: g.vendor,
+        canvasW: r.renderer.domElement.width,
+        canvasH: r.renderer.domElement.height,
+        dpr: r.renderer.getPixelRatio(),
+        quality: r.qualityPreset,
+        lowLatency: r.isLowLatency,
+        msaaSamples: r.composer.renderTarget1.samples,
+        commit,
+      },
+      sectors: this.benchResults.slice(),
+      totalS: (performance.now() - this.benchStartMs) / 1000,
+    };
+    const json = JSON.stringify(result);
+    console.log('[STRAND-BENCH]', json);
+    window.__STRAND_BENCH__ = result;
+    showBenchPanel(result, json);
+  }
+
+  /** Pointer lock regained while PAUSED: resume now, or once a settings warm-up finishes ("CALIBRATING…"). */
+  private resumeAfterWarmUp(): void {
+    if (!this.settingsWarm) {
+      this.setState('PLAYING');
+      return;
+    }
+    if (this.resumeWaiting) return;
+    this.resumeWaiting = true;
+    const hint = document.querySelector<HTMLElement>('#pause .hint');
+    if (hint) hint.textContent = PAUSE_HINT_CALIBRATING;
+    // The light "CLICK TO DEPLOY" overlay hides .hint: show the calibration notice in its message instead.
+    const mini = document.querySelector<HTMLElement>('#pause .mini-msg');
+    const miniHtml = mini ? mini.innerHTML : '';
+    if (mini) mini.textContent = PAUSE_HINT_CALIBRATING;
+    const settle = (): void => {
+      // settingsWarm may have been replaced by a later define change: keep waiting for the newest one.
+      const w = this.settingsWarm;
+      if (w) {
+        void w.then(settle);
+        return;
+      }
+      this.resumeWaiting = false;
+      if (hint) hint.textContent = PAUSE_HINT_RESUME;
+      if (mini) mini.innerHTML = miniHtml;
+      if (this.state === 'PAUSED' && this.input.isPointerLocked) this.setState('PLAYING');
+    };
+    settle();
   }
 
   /**
@@ -1384,15 +1965,21 @@ class App {
   }
 
   private updateTransition(realDt: number): void {
-    if (this.transitionT < 0) return;
+    // 12D-1a warming hold: transitionT is frozen (fader on) until the new district's programs are warm.
+    if (this.transitionT < 0 || this.transitionWarming) return;
     this.transitionT += realDt;
     if (!this.transitionBuilt && this.transitionT >= TRANSITION_FADE_S) {
       this.transitionBuilt = true;
       this.buildSector(this.sectorIndex + 1);
       this.spawnPlayer();
-      this.showSectorBanner();
       this.updateSectorLabel();
-      document.getElementById('fader')?.classList.remove('on');
+      this.transitionWarming = true;
+      void this.warmUp().then(() => {
+        this.transitionWarming = false;
+        if (this.state !== 'TRANSITION') return;
+        this.showSectorBanner();
+        document.getElementById('fader')?.classList.remove('on');
+      });
     }
     if (this.transitionBuilt && this.transitionT >= TRANSITION_FADE_S * 2) {
       this.transitionT = -1;
@@ -1447,13 +2034,13 @@ class App {
     this.loop++;
     this.stats = createRunStats(this.loop + 1);
     this.flow.resetScore();
-    this.buildSector(1);
-    this.updateSectorLabel();
-    this.spawnPlayer();
-    this.showSectorBanner();
-    this.pauseMini = true;
-    this.setState('PAUSED');
-    this.input.requestPointerLock();
+    // 12D-1a: rebuild behind the fader, start only once the programs are warm.
+    void this.rebuildWarm(1).then(() => {
+      this.showSectorBanner();
+      this.pauseMini = true;
+      this.setState('PAUSED');
+      this.input.requestPointerLock();
+    });
   }
 
   private returnToTitle(): void {
@@ -1470,10 +2057,13 @@ class App {
     this.effects.clearProjectiles();
     this.enemies.clear();
     this.buildSector(this.startSector);
+    // 12D-1a: the attract tolerates one compile frame — warm in the background (not awaited).
+    void this.warmUp();
     this.setGateOpen(this.debugGate);
     this.updateSectorLabel();
     this.clearTimer = -1;
     this.transitionT = -1;
+    this.transitionWarming = false;
     document.getElementById('fader')?.classList.remove('on');
     this.renderTitlePanels();
     this.audio.setCalm(true);
@@ -1483,9 +2073,12 @@ class App {
   start(): void {
     const frame = (now: number): void => {
       requestAnimationFrame(frame);
-      const realDt = Math.min((now - this.lastFrame) / 1000, MAX_FRAME_DT);
+      const rawMs = now - this.lastFrame;
+      const realDt = Math.min(rawMs / 1000, MAX_FRAME_DT);
       this.lastFrame = now;
       this.tick(realDt);
+      // 12D-1a ?bench=1: raw rAF delta (unclamped) + this frame's draw calls.
+      if (this.benchPhase !== 'DONE') this.benchFrame(rawMs);
     };
     requestAnimationFrame(frame);
   }
@@ -1671,6 +2264,8 @@ class App {
       return;
     }
     if (this.state !== 'PLAYING') return;
+    // 12D-1a ?bench=1: the scripted camera rides the district's cinematic loop.
+    if (this.benchMode) this.attract.step(dt);
     const cam = this.renderer.camera;
     this.equipment.fixedUpdate(dt, cam, this.clock.bulletTimeScale);
     this.player.fixedUpdate(dt, this.equipment.stepContext());
@@ -1725,6 +2320,26 @@ class App {
       fx.fade = clamp((this.deathTimer - glitchEnd * 0.5) / glitchEnd, 0, 1);
       // A sector already cleared stays cleared (stray rounds after the last kill only respawn the player).
       if (this.deathTimer >= this.deathDuration) this.spawnPlayer(!this.enemies.isCleared);
+    }
+    // 12D-1a debugFireAllEffects: the emulated death-glitch / fade post switches off after its window.
+    if (this.debugFxT >= 0) {
+      this.debugFxT -= realDt;
+      const cat = this.fxCatalogue;
+      const done = this.fxDelayedDone;
+      if (cat && done) {
+        const elapsed = DEBUG_FX_WINDOW_S - this.debugFxT;
+        for (let i = 0; i < cat.length; i++) {
+          const d = cat[i].delayS;
+          if (!d || done[i] || elapsed < d) continue;
+          done[i] = 1;
+          this.fxPointAhead(i, _dbgP);
+          cat[i].fire(_dbgP, _dbgF);
+        }
+      }
+      if (this.debugFxT < 0 && this.deathTimer < 0) {
+        this.renderer.postFx.glitch = 0;
+        this.renderer.postFx.fade = 0;
+      }
     }
 
     // --- Run clock, clear → modal / result, gate crossing, district transition ---
@@ -1803,6 +2418,8 @@ class App {
         cam.rotateX(kp.pitch);
         cam.translateZ(kp.z);
       }
+      // 12D-1a ?bench=1: override the player camera with the attract camera on layout.cinematicPath.
+      if (this.benchMode) this.attract.apply(cam, alpha, realDt);
       cam.updateMatrixWorld();
       this.viewModel.syncEnvironment(this.player.cameraEuler);
       // 12B-3 / 12B-4 indoor query (interior AABBs, zero allocations): weapon drying, room acoustics, lens drops.
@@ -2202,6 +2819,8 @@ declare global {
     strandShowError?: (message: string) => void;
     /** Debug handle (only with ?debug=1). */
     __STRAND_DEBUG__?: Record<string, unknown>;
+    /** 12D-1a `?bench=1` result (also logged as `[STRAND-BENCH] <json>`). */
+    __STRAND_BENCH__?: BenchResult;
   }
 }
 
@@ -2212,12 +2831,15 @@ function boot(): void {
   if (!container) throw new Error('#app container missing');
   // Yield once so the loading overlay paints before the synchronous texture generation.
   // setTimeout (not requestAnimationFrame): rAF never fires in hidden tabs / some embedded previews.
-  window.setTimeout(() => {
+  window.setTimeout(async () => {
     try {
       const app = new App(container);
+      // 12D-1a: compile every program of the first district before the loading overlay lifts.
+      await app.warmUp();
       app.start();
       loading?.classList.add('hidden');
       document.getElementById('title')?.classList.add('visible');
+      if (app.isBench) void app.runBench();
     } catch (err) {
       console.error(err);
       const message = `INITIALISATION FAILED — ${(err as Error).message}`;

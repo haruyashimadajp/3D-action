@@ -446,6 +446,24 @@ export class EquipmentManager {
   }
 
   /**
+   * 12D-1a debug only (`?debug=1` Gate W / `?bench=1` catalogue): fires `slot` once through the real fire path
+   * (guns get one round if empty). Never called in normal play.
+   */
+  debugFire(slot: SlotId, camera: THREE.PerspectiveCamera): void {
+    if (slot === 'GRAPPLE') {
+      this.fireHook(camera);
+      return;
+    }
+    if (this.ammo[slot] < 1) this.ammo[slot] = 1;
+    this.fireGun(GUNS[slot], camera);
+  }
+
+  /** 12D-1a debug only: forces a magazine count (the empty-magazine view-model state). */
+  debugSetAmmo(gun: GunId, n: number): void {
+    this.ammo[gun] = clamp(Math.round(n), 0, GUNS[gun].magazine);
+  }
+
+  /**
    * Instant magazine refill (skill hooks: SK_03 swing reloader, SK_04 wall overclock, SK_09 shield break).
    * ceil(magazine · fraction) ⇒ the 1-round sniper always refills to 1/1 at any fraction > 0.
    */

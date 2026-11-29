@@ -486,8 +486,12 @@ export class PlayerController {
     this.regenerating = false;
   }
 
+  /** 12D-1a `?bench=1` only: enemy damage is ignored (HP untouched). */
+  invulnerable = false;
+
   takeDamage(amount: number): void {
-    if (this.state === 'DEAD') return;
+    // 12D-1a `?bench=1`: the scripted benchmark run is invulnerable (never set in normal play).
+    if (this.state === 'DEAD' || this.invulnerable) return;
     this.hp = Math.max(0, this.hp - amount);
     this.lastDamageTime = this.simTime;
     this.regenerating = false;

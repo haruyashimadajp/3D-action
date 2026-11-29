@@ -31,6 +31,7 @@ import {
   clamp,
 } from '../config/constants';
 import type { ScreenFilterId } from '../config/skills';
+import { singleFlight, warmUpScenes, type WarmUpResult } from './WarmUp';
 
 /** 10A-1 pure helper: effective DPR obeying HIGH ≤ 1.25 and total pixel budget ≤ 2.2M px. */
 export function computeEffectiveDpr(
@@ -573,6 +574,12 @@ interface PooledLight {
   peak: number;
 }
 
+/** 12D-1a warm-up result + its split: program compile (warmUpScenes) vs the settling composer frame. */
+export interface RendererWarmUp extends WarmUpResult {
+  compileMs?: number;
+  settleMs?: number;
+}
+
 export class Renderer {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
@@ -620,6 +627,13 @@ export class Renderer {
   private readonly moonRight = new THREE.Vector3();
   private readonly moonUp = new THREE.Vector3();
   private readonly shadowTarget = new THREE.Vector3();
+  /**
+   * 12D-1a `?bench=1` only: optional GPU timer wrapped around `composer.render()` (never nested; null otherwise,
+   * so the normal render path is a single null check).
+   */
+  gpuTimer: { begin(): void; end(): void } | null = null;
+  /** 12D-1a single-flight program warm-up (concurrent callers share the in-flight promise). */
+  private readonly warmUpOnce = singleFlight(() => this.runWarmUp());
 
   constructor(container: HTMLElement) {
     const renderer = new THREE.WebGLRenderer({
@@ -633,7 +647,7 @@ export class Renderer {
     renderer.toneMappingExposure = RENDER.TONE_MAPPING_EXPOSURE;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = false;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap; // r187 rewrites PCFSoft → PCF on first use (12D-1a: warm the real variant)
     renderer.setClearColor(COLORS.SKY_ZENITH, 1);
     renderer.info.autoReset = false;
     container.appendChild(renderer.domElement);
@@ -923,6 +937,11 @@ export class Renderer {
     return sectorFogColor(palette, this.fog.color);
   }
 
+  /** Active quality preset (12D-1a bench env block). */
+  get qualityPreset(): QualityPreset {
+    return this.quality;
+  }
+
   get isLowLatency(): boolean {
     return this.lowLatency;
   }
@@ -936,7 +955,7 @@ export class Renderer {
     if (this.shadowsEnabled === enabled) return;
     this.shadowsEnabled = enabled;
     this.renderer.shadowMap.enabled = enabled;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.moonLight.castShadow = enabled;
     this.renderer.shadowMap.needsUpdate = true;
     this.scene.traverse((obj) => {
@@ -1105,7 +1124,46 @@ export class Renderer {
 
   render(): void {
     this.renderer.info.reset();
+    const t = this.gpuTimer;
+    if (t) t.begin();
     this.composer.render();
+    if (t) t.end();
+  }
+
+  /**
+   * 12D-1a program warm-up: compiles the world scene and the view-model scene against the composer's HalfFloat
+   * read buffer (the target they draw into in play, so tone-mapping / colour-space variants match), then renders
+   * one composer frame to settle the post / bloom / HDR-sanitize programs and, with shadows on, the shadow-depth
+   * programs inside the shadow frustum. Call only while the fader or loading screen is opaque. Single-flight.
+   */
+  warmUp(): Promise<RendererWarmUp> {
+    return this.warmUpOnce();
+  }
+
+  private async runWarmUp(): Promise<RendererWarmUp> {
+    const t0 = performance.now();
+    const res: RendererWarmUp = await warmUpScenes(this.renderer, this.composer.readBuffer, [
+      [this.scene, this.camera],
+      [this.viewModelScene, this.viewModelCamera],
+    ]);
+    res.compileMs = res.ms;
+    const t1 = performance.now();
+    // The settle frame is not a measured gameplay frame (?bench GPU timer stays out of it).
+    const timer = this.gpuTimer;
+    this.gpuTimer = null;
+    this.render();
+    this.gpuTimer = timer;
+    res.settleMs = performance.now() - t1;
+    const programs = this.renderer.info.programs;
+    res.programsAfter = programs ? programs.length : res.programsAfter;
+    res.ms = performance.now() - t0;
+    return res;
+  }
+
+  /** Number of linked WebGL programs (12D-1a Gate W / bench `programsDelta`). */
+  get programCount(): number {
+    const programs = this.renderer.info.programs;
+    return programs ? programs.length : 0;
   }
 
   get drawCalls(): number {
