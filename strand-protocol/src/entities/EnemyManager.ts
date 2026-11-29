@@ -70,7 +70,7 @@ import {
   createMoveResult,
   createRayHit,
 } from '../world/PhysicsWorld';
-import { BURST, type EffectsPool, type GrazeProbe, type ProjectileImpact, type ProjectileSpec } from './EffectsPool';
+import { BURST, DEBRIS_SURFACE, type EffectsPool, type GrazeProbe, type ParticleBurst, type ProjectileImpact, type ProjectileSpec } from './EffectsPool';
 import { getProceduralTextures } from '../engine/ProceduralTextures';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
@@ -121,6 +121,16 @@ export interface EnemyEvents {
   onEnemyStep?(position: THREE.Vector3): void;
   /** 8A-5 awareness cues: UNAWARE → ALERT (suspicion hum), spotted sting, sector-wide radio alarm, search over. */
   onAlertState?(kind: 'ALERT' | 'DETECTED' | 'COMBAT' | 'GLOBAL_COMBAT' | 'DEESCALATE' | 'CALM', position: THREE.Vector3 | null): void;
+  /**
+   * 12B-1: a humanoid armour plate (chest shell / shoulder pauldron) was sheared off, exposing the endo-core.
+   * `position` = world position of the plate (scratch vector — copy it if you keep it). Metal plate-shear SE.
+   */
+  onArmorStrip?(position: THREE.Vector3): void;
+  /**
+   * 12B-2: VALKYRIE-09 spectacle sky lightning (wing break / final kill). `azimuth` = yaw (rad, forward = +Z,
+   * `atan2(dx, dz)`) of the direction from the player toward the boss; `durationS` = flash length (real seconds).
+   */
+  onSkyLightning?(azimuth: number, durationS: number): void;
 }
 
 /** Progression hooks (FLOW rank / skills / modifiers); neutral defaults. */
@@ -168,6 +178,35 @@ const _m1Quat = new THREE.Quaternion();
 const _m1 = new THREE.Matrix4();
 const _col = new THREE.Color();
 const _c4 = new THREE.Vector4();
+const _euler = new THREE.Euler();
+/** 12B-1 reactor-cell cyan flicker (linear). */
+const _reactorCyan = new THREE.Color(0x38f8ff);
+/** 12B-1 exposed-conduit sparks (tiny bursts: 2 orange / 1 cyan particles). */
+const CONDUIT_SPARK_ORANGE: ParticleBurst = { count: 2, color: 0xff8a2a, intensity: 3.4, speed: 3.8, spread: 0.75, life: 0.34, gravity: -13, size: 0.022, minor: true };
+const CONDUIT_SPARK_CYAN: ParticleBurst = { count: 1, color: 0x38f8ff, intensity: 3.8, speed: 3.2, spread: 0.6, life: 0.3, gravity: -10, size: 0.02, minor: true };
+/** 12B-2 VALKYRIE-09 spectacle palette. */
+const SPECTACLE_CRIMSON = 0xff0055;
+const SPECTACLE_CYAN = 0x38f8ff;
+/** Gold-crimson final-kill ring. */
+const SPECTACLE_GOLD = 0xff8a3a;
+/** Wing-break shockwave / plate counts (12B-2). */
+const WING_BREAK_PLATES = 24;
+const SPECTACLE_LIGHTNING_S = 0.45;
+const _sparkCand = new Int16Array(4);
+const _stripPt = new THREE.Vector3();
+const _stripDir = new THREE.Vector3();
+/** 12B-1: regular humanoids carry strippable plates (VALKYRIE shares the body but never strips). */
+function isStrippableKind(k: EnemyKind): boolean {
+  return k === 'ENFORCER' || k === 'AEGIS' || k === 'VEIL' || k === 'PHANTOM';
+}
+function stripCount(mask: number): number {
+  return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1);
+}
+/** Allocation-free hash noise in [0, 1) (keeps the gameplay RNG sequence untouched by cosmetic effects). */
+function hash01(a: number, b: number): number {
+  const x = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
 /** 8A-5 armour-rim state code carried in the batch colour alpha (1 = legacy red / cyan rim). */
 const RIM_CODE: Readonly<Record<AlertState, number>> = { UNAWARE: 0.8, ALERT: 0.6, DETECTED: 0.4, COMBAT: 0.2 };
 const _rayHit = createRayHit();
@@ -314,7 +353,13 @@ function buildGeometries(): Record<GeoName, THREE.BufferGeometry> {
 // =============================================================================================
 // Rig
 // =============================================================================================
-type PartRole =
+/**
+ * Per-part render / gameplay role. 12B-1 (Phase 13 glb contract, HERO §7): `'ENDO'` = inner cyber-endo skeleton
+ * (sternum, ribs, clavicle strut + conduits, shoulder ball sockets), `'CORE'` = the pulsing inner reactor cell,
+ * `'STRIP_CHEST'` / `'STRIP_SHOULDER_L'` / `'STRIP_SHOULDER_R'` = detachable outer armour plates (with the accent
+ * strips mounted on them). The role is also written to each socket's `.name`.
+ */
+export type PartRole =
   | 'ARMOR'
   | 'VISOR'
   | 'ACCENT'
@@ -323,13 +368,34 @@ type PartRole =
   | 'ROTOR'
   | 'THRUSTER'
   | 'SCOPE'
-  | 'CORE';
+  | 'CORE'
+  | 'ENDO'
+  | 'STRIP_CHEST'
+  | 'STRIP_SHOULDER_L'
+  | 'STRIP_SHOULDER_R';
+
+/** 12B-1 strippable plate groups: bit in `Enemy.armorStrippedMask` → role. */
+export const ARMOR_STRIP_BITS = { CHEST: 1, SHOULDER_L: 2, SHOULDER_R: 4 } as const;
+const STRIP_ROLE_BY_BIT: readonly PartRole[] = ['STRIP_CHEST', 'STRIP_SHOULDER_L', 'STRIP_SHOULDER_R'];
+/** 12B-1 HP fractions below which the 1st / 2nd plate is sheared off (regular humanoids only, never bosses). */
+export const ARMOR_STRIP = {
+  FIRST_HP_FRAC: 0.6,
+  SECOND_HP_FRAC: 0.3,
+  /** Exposed-conduit spark interval range (s, simulation time) and camera cull distance (m). */
+  SPARK_MIN_S: 0.35,
+  SPARK_MAX_S: 0.65,
+  SPARK_CULL_M: 40,
+} as const;
+/** Phase 13 canonical humanoid joint names (glb rigs bind by `Object3D.name`). */
+export const CANONICAL_JOINTS = ['pelvis', 'torso', 'head', 'armL', 'foreL', 'armR', 'foreR', 'weapon', 'legL', 'shinL', 'legR', 'shinR', 'wingL', 'wingR'] as const;
 
 interface Part {
   readonly socket: THREE.Object3D;
   readonly geo: GeoName;
   /** 0 = armour batch, 1 = glow batch. */
   readonly batch: 0 | 1;
+  /** Same as `batch === 1` (glow batch); kept for the Phase 13 / test contract. */
+  readonly glow: boolean;
   readonly inst: number;
   readonly role: PartRole;
   /** Linear base colour (glow parts pre-multiplied by their emissive intensity). */
@@ -383,8 +449,12 @@ class Rig {
   dDetached: Uint8Array = new Uint8Array(0);
   /** Per-part debris age (s). */
   dAge: Float32Array = new Float32Array(0);
+  /** 12B-1 exposed-conduit spark sources (part indices): conduit L, conduit R, shoulder socket L, socket R (−1 = none). */
+  readonly sparkSrc = new Int16Array([-1, -1, -1, -1]);
   // Phantom afterimages
   readonly ghostParts: Part[] = [];
+  /** Part index of each ghost part (stripped plates are skipped in new snapshots). */
+  ghostPartIdx: Int16Array = new Int16Array(0);
   ghostInst: Int32Array = new Int32Array(0);
   readonly ghostLife = new Float32Array(GHOST_SNAPSHOTS);
   ghostNext = 0;
@@ -408,6 +478,8 @@ class Rig {
       wingR: g(),
       rotors: [],
     };
+    // Phase 13 contract: canonical joint names so a Blender-rigged glb binds by name.
+    for (const n of CANONICAL_JOINTS) this.joints[n].name = n;
     this.root.name = `Enemy-${kind}`;
   }
 
@@ -447,6 +519,7 @@ class RigBuilder {
     opts: { wing?: number; ghost?: boolean } = {},
   ): THREE.Object3D {
     const socket = new THREE.Object3D();
+    socket.name = role;
     socket.position.set(p[0], p[1], p[2]);
     socket.scale.set(s[0], s[1], s[2]);
     socket.rotation.set(r[0], r[1], r[2]);
@@ -456,14 +529,20 @@ class RigBuilder {
     batch.setVisibleAt(inst, false);
     const base = new THREE.Color(color).multiplyScalar(intensity);
     batch.setColorAt(inst, base);
-    this.rig.parts.push({ socket, geo, batch: glow ? 1 : 0, inst, role, base, wing: opts.wing ?? 0, ghost: opts.ghost ?? false });
+    this.rig.parts.push({ socket, geo, batch: glow ? 1 : 0, glow, inst, role, base, wing: opts.wing ?? 0, ghost: opts.ghost ?? false });
     return socket;
   }
 
   /** Allocates Phantom afterimage instances (glow batch copies of the ghost parts). */
   allocateGhosts(color: number): void {
     const rig = this.rig;
-    for (const p of rig.parts) if (p.ghost) rig.ghostParts.push(p);
+    const idx: number[] = [];
+    for (let k = 0; k < rig.parts.length; k++) {
+      if (!rig.parts[k].ghost) continue;
+      rig.ghostParts.push(rig.parts[k]);
+      idx.push(k);
+    }
+    rig.ghostPartIdx = new Int16Array(idx);
     rig.ghostInst = new Int32Array(GHOST_SNAPSHOTS * rig.ghostParts.length);
     _col.setHex(color);
     for (let s = 0; s < GHOST_SNAPSHOTS; s++) {
@@ -501,6 +580,81 @@ interface HumanoidStyle {
   heavy: boolean;
 }
 
+/** 12B-1 inner cyber-endo core layout (torso-local metres; HERO §5.3). */
+const ENDO = {
+  TITANIUM: 0x2b323c,
+  SOCKET_COLOR: 0x36404d,
+  /** Reactor cell: warm orange core with a cyan flicker (pulsed in writeRig). */
+  REACTOR_COLOR: 0xff7a2a,
+  REACTOR_CYAN: 0x38f8ff,
+  REACTOR_INTENSITY: 1.9,
+  REACTOR_R: 0.065,
+  STERNUM: [0.1, 0.28, 0.12] as V3,
+  RIB: [0.26, 0.03, 0.14] as V3,
+  RIB_Y: [0.28, 0.36, 0.44] as readonly number[],
+  SOCKET_R: 0.072,
+  /** Socket centre sits this far below the pauldron top (minus its radius) and nudged outward. */
+  SOCKET_TOP_GAP: 0.006,
+  SOCKET_DX: 0.012,
+  /** Shoulder joint x in torso space (arm pivot, see buildHumanoidBody). */
+  ARM_PIVOT_X: 0.29,
+  CHEST_Y: 0.36,
+} as const;
+
+/** Half-width (x) of the flipped hexagonal chest taper's side flats at torso height `y` (chamfered lathe profile). */
+function chestHalfWidth(st: HumanoidStyle, y: number): number {
+  const yl = clamp(-(y - ENDO.CHEST_Y) / st.chest[1], -0.5, 0.5); // pre-flip lathe profile coordinate
+  let r: number;
+  if (yl <= -0.44) r = 0.44 + ((yl + 0.5) / 0.06) * 0.06;
+  else if (yl <= 0.44) r = 0.5 - ((yl + 0.44) / 0.88) * 0.13;
+  else r = 0.37 - ((yl - 0.44) / 0.06) * 0.06;
+  return Math.cos(Math.PI / 6) * r * st.chest[0];
+}
+
+/**
+ * 12B-1 inner cyber-endo core, fully enclosed by the intact chest shell (+≥ 1 cm clearance, verified per style):
+ * recessed armoured spine column (back half, z ≤ +0.02), dark ribbed titanium sternum, 3 rib struts, clavicle
+ * strut + twin power conduits, and the recessed pulsing reactor cell in a machined collar.
+ */
+function buildEndoCore(b: RigBuilder, rig: Rig, st: HumanoidStyle, ghost: boolean): void {
+  const t = rig.joints.torso;
+  const cx = st.chest[0];
+  const cy = st.chest[1];
+  const cz = st.chest[2];
+  const T = ENDO.TITANIUM;
+  // Recessed spine column: same flipped hex taper, narrowed and pushed back so it never reaches the shell. Audit fix:
+  // its back face reaches z ≤ −0.14 so it overlaps the backpack box (z −0.27…−0.13) — no side slit once stripped.
+  const spineBack = Math.min(-cz * 0.44, -0.14);
+  const spineFront = 0.02;
+  b.add(t, 'taper', false, [0, ENDO.CHEST_Y + 0.005, (spineBack + spineFront) / 2], [cx * 0.62, cy * 0.94, spineFront - spineBack], st.armor, 1, 'ARMOR', [Math.PI, 0, 0], { ghost });
+  // Sternum + rib struts (backs embedded in the spine column: a solid load path).
+  b.add(t, 'box', false, [0, 0.355, 0.02], ENDO.STERNUM, T, 1, 'ENDO');
+  for (const y of ENDO.RIB_Y) b.add(t, 'box', false, [0, y, -0.005], ENDO.RIB, T, 1, 'ENDO');
+  // Clavicle strut across the shoulder line. Audit fix: it runs all the way into both shoulder ball sockets
+  // (centre x = arm pivot 0.29 + SOCKET_DX), so the arms keep a solid load path to the spine in every strip state.
+  // Band y 0.462–0.498 / z −0.06…−0.01 sits under the intact shell + pauldrons; on the slimmer VEIL / PHANTOM shells
+  // a ~2 cm dark stub shows in the shell-to-pauldron gap from front / back, reading as the shoulder joint.
+  const yokeY = 0.47;
+  const yokeHalf = chestHalfWidth(st, yokeY) - 0.02;
+  const strutHalf = ENDO.ARM_PIVOT_X + ENDO.SOCKET_DX;
+  b.add(t, 'box', false, [0, 0.48, -0.035], [strutHalf * 2, 0.036, 0.05], T, 1, 'ENDO');
+  // Twin clavicle power conduits: sternum top → strut ends.
+  for (const side of [-1, 1] as const) {
+    _v1.set(side * 0.035, 0.465, 0.05);
+    _v2.set(side * (yokeHalf - 0.02), 0.475, -0.01);
+    _v3.subVectors(_v2, _v1);
+    const len = _v3.length();
+    _q1.setFromUnitVectors(UP, _v3.multiplyScalar(1 / len));
+    _euler.setFromQuaternion(_q1);
+    _v4.addVectors(_v1, _v2).multiplyScalar(0.5);
+    rig.sparkSrc[side < 0 ? 0 : 1] = rig.parts.length;
+    b.add(t, 'cyl', false, [_v4.x, _v4.y, _v4.z], [0.03, len, 0.03], ENDO.SOCKET_COLOR, 1, 'ENDO', [_euler.x, _euler.y, _euler.z]);
+  }
+  // Recessed reactor cell in a machined collar on the sternum (faces +Z).
+  b.add(t, 'torus', false, [0, ENDO.CHEST_Y, 0.082], [0.15, 0.15, 0.15], ENDO.SOCKET_COLOR, 1, 'ENDO', [Math.PI / 2, 0, 0]);
+  b.add(t, 'cyl', true, [0, ENDO.CHEST_Y, 0.07], [ENDO.REACTOR_R * 2, 0.05, ENDO.REACTOR_R * 2], ENDO.REACTOR_COLOR, ENDO.REACTOR_INTENSITY, 'CORE', [Math.PI / 2, 0, 0]);
+}
+
 /** Root → Pelvis → Torso → Head(Visor) / ArmL / ArmR(Weapon) / LegL / LegR (§5.2). Forward = +Z. */
 function buildHumanoidBody(b: RigBuilder, rig: Rig, st: HumanoidStyle, ghost: boolean): void {
   const j = rig.joints;
@@ -516,11 +670,14 @@ function buildHumanoidBody(b: RigBuilder, rig: Rig, st: HumanoidStyle, ghost: bo
   j.pelvis.add(j.torso);
   j.torso.position.set(0, 0.1, 0);
   b.add(j.torso, 'box', false, [0, 0.1, 0], [0.28, 0.22, 0.2], U, 1, 'ARMOR', [0, 0, 0], { ghost });
-  b.add(j.torso, 'taper', false, [0, 0.36, 0], st.chest, A, 1, 'ARMOR', [Math.PI, 0, 0], { ghost });
-  b.add(j.torso, 'box', false, [0, 0.38, st.chest[2] * 0.48], [st.chest[0] * 0.72, 0.2, 0.06], A, 1, 'ARMOR');
+  // 12B-1: the outer chest shell keeps its exact silhouette but is now a strippable plate (with the front plate and
+  // the accent strip mounted on it, so nothing floats once it is gone).
+  b.add(j.torso, 'taper', false, [0, 0.36, 0], st.chest, A, 1, 'STRIP_CHEST', [Math.PI, 0, 0], { ghost });
+  b.add(j.torso, 'box', false, [0, 0.38, st.chest[2] * 0.48], [st.chest[0] * 0.72, 0.2, 0.06], A, 1, 'STRIP_CHEST');
   b.add(j.torso, 'box', false, [0, 0.36, -0.2], [0.3, 0.32, 0.14], U, 1, 'ARMOR');
   // 5B-4 kind-coloured chest core (Enforcer red · Aegis orange · Veil crimson · Phantom violet · boss white→crimson).
-  b.add(j.torso, 'box', true, [0, 0.33, st.chest[2] * 0.48 + 0.035], [0.16, 0.05, 0.022], st.accent, 2.6, 'CORE');
+  b.add(j.torso, 'box', true, [0, 0.33, st.chest[2] * 0.48 + 0.035], [0.16, 0.05, 0.022], st.accent, 2.6, 'STRIP_CHEST');
+  buildEndoCore(b, rig, st, ghost);
   rig.chestRef.position.set(0, 0.0, 0);
   j.pelvis.add(rig.chestRef);
 
@@ -541,9 +698,18 @@ function buildHumanoidBody(b: RigBuilder, rig: Rig, st: HumanoidStyle, ghost: bo
     const arm = side < 0 ? j.armL : j.armR;
     const fore = side < 0 ? j.foreL : j.foreR;
     j.torso.add(arm);
-    arm.position.set(side * 0.29, 0.46, 0);
-    b.add(arm, 'box', false, [side * 0.02, 0.05, 0], st.shoulder, A, 1, 'ARMOR');
-    b.add(arm, 'box', true, [side * 0.02, 0.05 + st.shoulder[1] * 0.5 + 0.01, st.shoulder[2] * 0.3], [st.shoulder[0] * 0.9, 0.028, 0.026], st.accent, ACC * 1.2, 'ACCENT');
+    arm.position.set(side * ENDO.ARM_PIVOT_X, 0.46, 0);
+    // 12B-1: strippable pauldron + its accent strip; the machined ball socket underneath stays (sits just inside the
+    // pauldron's top / sides, its lower cap merging into the upper-arm cylinder).
+    const stripRole: PartRole = side < 0 ? 'STRIP_SHOULDER_L' : 'STRIP_SHOULDER_R';
+    b.add(arm, 'box', false, [side * 0.02, 0.05, 0], st.shoulder, A, 1, stripRole);
+    b.add(arm, 'box', true, [side * 0.02, 0.05 + st.shoulder[1] * 0.5 + 0.01, st.shoulder[2] * 0.3], [st.shoulder[0] * 0.9, 0.028, 0.026], st.accent, ACC * 1.2, stripRole);
+    // Socket: r 0.072 m ball, vertically trimmed under low pauldrons so it spans pauldron top → upper-arm cylinder
+    // top (−0.02 m) and never bulges past the arm while intact.
+    const sockTop = 0.05 + st.shoulder[1] * 0.5 - ENDO.SOCKET_TOP_GAP;
+    const sockRy = Math.min(ENDO.SOCKET_R, (sockTop + 0.02) / 2);
+    rig.sparkSrc[side < 0 ? 2 : 3] = rig.parts.length;
+    b.add(arm, 'sphere', false, [side * ENDO.SOCKET_DX, sockTop - sockRy, 0], [ENDO.SOCKET_R * 2, sockRy * 2, ENDO.SOCKET_R * 2], ENDO.SOCKET_COLOR, 1, 'ENDO');
     b.add(arm, 'cyl', false, [0, -0.17, 0], [0.11, 0.3, 0.11], U, 1, 'ARMOR', [0, 0, 0], { ghost });
     arm.add(fore);
     fore.position.set(0, -0.33, 0);
@@ -989,6 +1155,13 @@ class Enemy implements StealthAgent {
   recoilV = 0;
   hitFlash = 0;
   visorBroken = false;
+  /**
+   * 12B-1 sheared-off armour plates (bits of ARMOR_STRIP_BITS: 1 chest · 2 left pauldron · 4 right pauldron).
+   * Regular humanoids only (never bosses); reset to 0 on spawn / release / sector reset.
+   */
+  armorStrippedMask = 0;
+  /** 12B-1 countdown (simulation s) to the next exposed-conduit spark. */
+  stripSparkT = 0;
   walkPhase = 0;
   animSpeed = 0;
   crouch = 0;
@@ -1131,8 +1304,9 @@ function writeV(arr: Float32Array, i: number, v: THREE.Vector3): void {
 // =============================================================================================
 const ENEMY_SLOTS = 24;
 const MISSILE_CAP = 8;
-const ARMOR_INSTANCES = 2400;
-const GLOW_INSTANCES = 1500;
+/** 12B-1: 2400 → 3600 / 1500 → 2100 for the endo-core parts (+0 draw calls; geometry buffers unchanged). */
+const ARMOR_INSTANCES = 3600;
+const GLOW_INSTANCES = 2100;
 const SHIELD_CAP = RIG_POOL.AEGIS;
 const PLAYER_TARGET_ID = 9999;
 const MISSILE_ID_BASE = 1000;
@@ -1898,6 +2072,8 @@ export class EnemyManager {
     e.recoil = e.recoilV = 0;
     e.hitFlash = 0;
     e.visorBroken = false;
+    e.armorStrippedMask = 0;
+    e.stripSparkT = 0;
     e.walkPhase = this.rng() * Math.PI * 2;
     e.animSpeed = 0;
     e.crouch = 0;
@@ -2105,6 +2281,7 @@ export class EnemyManager {
     e.rig = null;
     e.active = false;
     e.alive = false;
+    e.armorStrippedMask = 0;
     e.hit.alive = false;
     e.shieldTarget.alive = false;
     e.wingTargetL.alive = false;
@@ -2586,6 +2763,7 @@ export class EnemyManager {
    */
   breachBlast(pos: THREE.Vector3, inward: THREE.Vector3, range: number, dmg: number, stunS: number, knock: number): number {
     let n = 0;
+    let stunned = 0;
     for (const e of this.enemies) {
       if (!e.active || !e.alive || e.kind === 'DRONE' || e.isBoss) continue;
       const dx = e.pos.x - pos.x;
@@ -2599,7 +2777,10 @@ export class EnemyManager {
       e.vel.x += inward.x * knock;
       e.vel.z += inward.z * knock;
       n++;
+      if (e.alive) stunned++;
     }
+    // 12B-2: one short breach-stun hit-stop per breach (kills already raise their own kill hit-stop).
+    if (stunned > 0) this.events.onHitstop?.(HITSTOP.BREACH_STUN);
     return n;
   }
 
@@ -3715,6 +3896,7 @@ export class EnemyManager {
         const ryaw = e.prevYaw + wrapAngle(e.yaw - e.prevYaw) * alpha;
         this.poseEnemy(e, _v4, ryaw, realDt, simDt);
         this.writeRig(e, blinkOn);
+        if (e.armorStrippedMask !== 0) this.updateStripSparks(e, simDt, cam.position);
         // 10A-5.2: Diegetic volumetric tactical flashlight / visor scanner cones for patrolling UNAWARE & ALERT ground units and Drones (hidden in DETECTED/COMBAT).
         if (
           !e.isBoss &&
@@ -3865,6 +4047,9 @@ export class EnemyManager {
     const lean = amp * 0.12 + crouch * 0.28 + (e.stun > 0 ? 0.3 : 0);
     j.torso.rotation.set(-pitch * 0.35 * aim + lean + e.flinchX - e.recoil * 0.06, localYaw * 0.55 * aim - j.pelvis.rotation.y, e.flinchZ);
     j.head.rotation.set(-pitch * 0.35 * aim + (e.stun > 0 ? 0.3 : 0), localYaw * 0.35 * aim, 0);
+    // 12B-2: coupled head snap on the same flinch spring (no extra state).
+    j.head.rotation.x += e.flinchX * 0.85;
+    j.head.rotation.z += e.flinchZ * 0.6;
 
     // Right arm holds the weapon on the aim line; low-ready swing when not engaged.
     const armAim = -Math.PI / 2 - pitch * 0.65;
@@ -3960,8 +4145,11 @@ export class EnemyManager {
         continue;
       }
       batch.setMatrixAt(p.inst, p.socket.matrixWorld);
-      switch (p.role) {
+      // 12B-1: strippable plates paint like the part they replace (armour plate / accent strip).
+      const role = p.role === 'STRIP_CHEST' || p.role === 'STRIP_SHOULDER_L' || p.role === 'STRIP_SHOULDER_R' ? (p.batch === 0 ? 'ARMOR' : 'ACCENT') : p.role;
+      switch (role) {
         case 'ARMOR':
+        case 'ENDO':
           if (glitch) _col.setRGB(0.2, 2.2, 2.6);
           else _col.copy(p.base).addScalar(flash);
           break;
@@ -3977,11 +4165,18 @@ export class EnemyManager {
           _col.setHex(e.bossPhase === 2 ? VB.WING_COLOR_P2 : VB.WING_COLOR_P1).multiplyScalar(3.0 * thrusterK);
           break;
         case 'ACCENT':
-        case 'CORE':
           // VALKYRIE: white accents turn crimson in phase 2 (same intensity).
           if (e.isBoss && e.bossPhase === 2) _col.setHex(BOSS_ACCENT_P2).multiplyScalar(Math.max(p.base.r, p.base.g, p.base.b));
           else _col.copy(p.base);
           break;
+        case 'CORE': {
+          // 12B-1 inner reactor cell: warm orange heartbeat with a cyan flicker (only visible once the chest is open).
+          const beat = 0.5 + 0.5 * Math.sin(this.realTime * 6.5 + e.index * 1.7);
+          const flick = beat * beat * beat * beat;
+          // Lerp (not add) toward cyan on the flicker peak so it reads cyan instead of blooming to a white disc.
+          _col.copy(p.base).lerp(_reactorCyan, flick * 0.75).multiplyScalar(0.6 + 0.6 * beat);
+          break;
+        }
         default:
           _col.copy(p.base);
           break;
@@ -4065,7 +4260,8 @@ export class EnemyManager {
         for (let k = 0; k < n; k++) {
           const inst = rig.ghostInst[s * n + k];
           this.glow.setMatrixAt(inst, rig.ghostParts[k].socket.matrixWorld);
-          this.glow.setVisibleAt(inst, true);
+          // 12B-1: a sheared-off plate leaves no afterimage.
+          this.glow.setVisibleAt(inst, rig.dDetached[rig.ghostPartIdx[k]] === 0);
         }
       }
     }
@@ -4339,6 +4535,8 @@ export class EnemyManager {
 
   private damageShield(e: Enemy, dmg: number, point: THREE.Vector3, dir: THREE.Vector3, weapon: number): void {
     this.stealth.onDamaged(e, this.player.position);
+    _stripPt.copy(point);
+    _stripDir.copy(dir);
     e.shieldHp -= dmg;
     e.shieldFlash = 0.07;
     _v1.copy(dir).negate();
@@ -4359,6 +4557,8 @@ export class EnemyManager {
     this.player.addTrauma(SHAKE.SHIELD_OR_BOSS_PART_BREAK);
     this.events.onHitMarker?.('PART');
     this.events.onShieldBreak?.(_v2, weapon);
+    // 12B-1: the shield-break overload shears off one more plate.
+    this.updateArmorStrip(e, _stripPt, _stripDir, 1);
   }
 
   private damageWing(e: Enemy, side: number, dmg: number, point: THREE.Vector3, dir: THREE.Vector3, weapon: number): void {
@@ -4381,11 +4581,44 @@ export class EnemyManager {
     this.effects.burst(_v2, _v1, BURST.BREAK_DEBRIS, VB.WING_COLOR_P2);
     this.effects.spawnRing(_v2, _v1, 0xffffff, 3.5, 0.4, 7, 0.45);
     this.renderer.flashLight(_v2, VB.WING_COLOR_P2, 20, 18, 0.25);
+    this.wingBreakSpectacle(e, _v2);
     this.events.onHitstop?.(HITSTOP.SHIELD_OR_BOSS_PART_BREAK);
     this.player.addTrauma(SHAKE.SHIELD_OR_BOSS_PART_BREAK);
     this.events.onHitMarker?.('PART');
     this.events.onBossPartBreak?.(_v2, weapon);
     this.startDowned(e);
+  }
+
+  /**
+   * 12B-2 VALKYRIE wing-break spectacle: twin concentric crimson + cyan shockwaves (0.6 → 14 m, 0.48 s), 24 metallic
+   * plates into the shared DestructDebris pool and a sky-lightning request toward the boss. Zero allocations.
+   */
+  private wingBreakSpectacle(e: Enemy, at: THREE.Vector3): void {
+    _v5.copy(at);
+    this.effects.spawnRing(_v5, UP, SPECTACLE_CRIMSON, 4.5, 0.6, 14, 0.48);
+    _v5.y += 0.25;
+    this.effects.spawnRing(_v5, UP, SPECTACLE_CYAN, 3.6, 0.6, 14, 0.48);
+    _v5.y -= 0.25;
+    _v4.copy(_v5).setY(_v5.y + 0.2);
+    this.physics.raycast(_v4, DOWN, 200, _rayHit);
+    const floorY = _rayHit.hit ? _rayHit.point.y : _v5.y - 200;
+    for (let i = 0; i < WING_BREAK_PLATES; i++) {
+      const a = (i / WING_BREAK_PLATES) * Math.PI * 2 + hash01(i, this.simTime) * 0.5;
+      const sp = 4 + hash01(this.simTime, i + 11) * 6;
+      const sz = hash01(i + 5, e.index + this.simTime);
+      this.effects.debris.spawn(
+        _v5.x + Math.sin(a) * 0.15, _v5.y, _v5.z + Math.cos(a) * 0.15,
+        Math.sin(a) * sp, 3 + hash01(i + 29, this.simTime) * 6, Math.cos(a) * sp,
+        0.1 + sz * 0.16, 0.025, 0.08 + sz * 0.12,
+        i % 3 === 0 ? ENDO.TITANIUM : BOSS_ARMOR, false, floorY, 1.2 + hash01(i, 3.7) * 1.2, 0.6, DEBRIS_SURFACE.METAL,
+      );
+    }
+    this.events.onSkyLightning?.(this.azimuthToward(e.pos), SPECTACLE_LIGHTNING_S);
+  }
+
+  /** Yaw (rad, forward = +Z) from the player toward `p` — the sky flash appears behind the boss. */
+  private azimuthToward(p: THREE.Vector3): number {
+    return yawOf(p.x - this.player.position.x, p.z - this.player.position.z);
   }
 
   /**
@@ -4395,6 +4628,9 @@ export class EnemyManager {
    */
   applyDamage(e: Enemy, dmg: number, head: boolean, point: THREE.Vector3, dir: THREE.Vector3, weapon: number): void {
     if (!e.alive) return;
+    // Callers may pass module scratch vectors that the feedback below overwrites.
+    _stripPt.copy(point);
+    _stripDir.copy(dir);
     e.stealthHit = !isEngaged(e.alertState);
     if (e.hp - dmg > 0) this.stealth.onDamaged(e, this.player.position);
     e.hp -= dmg;
@@ -4402,7 +4638,8 @@ export class EnemyManager {
     // Flinch away from the hit (local frame).
     const fwd = dir.x * Math.sin(e.yaw) + dir.z * Math.cos(e.yaw);
     const side = dir.x * Math.cos(e.yaw) - dir.z * Math.sin(e.yaw);
-    const k = clamp(dmg / 60, 0.3, 1.6);
+    // 12B-2: head shots snap 1.35× harder.
+    const k = clamp(dmg / 60, 0.3, 1.6) * (head ? 1.35 : 1);
     e.flinchVX += fwd * 5 * k;
     e.flinchVZ += -side * 5 * k;
     _v1.copy(dir).negate();
@@ -4418,9 +4655,138 @@ export class EnemyManager {
         this.effects.burst(point, _v1, BURST.HIT_SPARK);
         this.events.onHitMarker?.(this.markerOverride ?? 'BODY');
       }
+      // 12B-1: < 60 % / < 30 % HP (or a heavy K-90 body hit) shears off armour plates.
+      this.updateArmorStrip(e, _stripPt, _stripDir, weapon === 1 && !head ? 1 : 0);
       return;
     }
     this.kill(e, head, point, dir, weapon);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 12B-1 strippable armour plates (regular humanoids only — never VALKYRIE, which shares the body builder)
+  // ---------------------------------------------------------------------------------------------
+  /** Strips plates until the HP threshold count (1 below 60 %, 2 below 30 %) or `extra` more plates are gone. */
+  private updateArmorStrip(e: Enemy, point: THREE.Vector3, dir: THREE.Vector3, extra: number): void {
+    if (!e.alive || e.isBoss || !e.rig || !isStrippableKind(e.kind)) return;
+    const frac = e.hp / Math.max(1e-6, e.maxHp);
+    let count = stripCount(e.armorStrippedMask);
+    let want = frac < ARMOR_STRIP.SECOND_HP_FRAC ? 2 : frac < ARMOR_STRIP.FIRST_HP_FRAC ? 1 : 0;
+    want = Math.min(3, Math.max(want, count + extra));
+    while (count < want) {
+      if (!this.stripNearestPlate(e, point, dir)) break;
+      count++;
+    }
+  }
+
+  /** Shears off the unstripped plate group nearest to `point` (chest weighted first). Returns false if none left. */
+  private stripNearestPlate(e: Enemy, point: THREE.Vector3, dir: THREE.Vector3): boolean {
+    const rig = e.rig as Rig;
+    let bestBit = -1;
+    let bestD = Infinity;
+    for (let b = 0; b < 3; b++) {
+      if (e.armorStrippedMask & (1 << b)) continue;
+      const role = STRIP_ROLE_BY_BIT[b];
+      for (let k = 0; k < rig.parts.length; k++) {
+        const p = rig.parts[k];
+        if (p.role !== role || p.batch !== 0) continue;
+        _v5.setFromMatrixPosition(p.socket.matrixWorld);
+        const d = _v5.distanceToSquared(point) * (b === 0 ? 0.36 : 1);
+        if (d < bestD) {
+          bestD = d;
+          bestBit = b;
+        }
+        break;
+      }
+    }
+    if (bestBit < 0) return false;
+    this.stripPlate(e, bestBit, dir);
+    return true;
+  }
+
+  /**
+   * Hides every part of plate group `bit` in its batch (dDetached = 2 so writeRig / detachPart / updateDebris skip
+   * it and it never reappears on death; spawn() restores it), ejects matching dark metal plates into the shared
+   * DestructDebris pool, sprays sparks and raises `onArmorStrip`. Zero allocations.
+   */
+  private stripPlate(e: Enemy, bit: number, dir: THREE.Vector3): void {
+    const rig = e.rig as Rig;
+    const role = STRIP_ROLE_BY_BIT[bit];
+    e.armorStrippedMask |= 1 << bit;
+    e.stripSparkT = Math.min(e.stripSparkT, 0.12);
+    // Outward push: enemy forward for the chest, enemy left / right for a pauldron (yaw about +Y, forward = +Z).
+    const sy = Math.sin(e.yaw);
+    const cy = Math.cos(e.yaw);
+    if (bit === 0) _v3.set(sy, 0, cy);
+    else {
+      const s = bit === 1 ? -1 : 1;
+      _v3.set(cy * s, 0, -sy * s);
+    }
+    // Audit fix: only the shot's lateral component nudges the plate (a frontal shot no longer cancels the outward
+    // push), and plates land on the real floor under the enemy (ledges / decks), like the wing-break plates.
+    const lat = dir.x * _v3.z - dir.z * _v3.x;
+    const lx = _v3.z * lat * 1.4;
+    const lz = -_v3.x * lat * 1.4;
+    _v5.copy(e.pos).setY(e.pos.y + 0.6 * e.scale);
+    this.physics.raycast(_v5, DOWN, 60, _rayHit);
+    const floorY = _rayHit.hit ? _rayHit.point.y : e.pos.y;
+    let anchor = false;
+    for (let k = 0; k < rig.parts.length; k++) {
+      const p = rig.parts[k];
+      if (p.role !== role || rig.dDetached[k]) continue;
+      rig.dDetached[k] = 2;
+      (p.glow ? this.glow : this.armor).setVisibleAt(p.inst, false);
+      if (p.glow) continue;
+      p.socket.matrixWorld.decompose(_v1, _q1, _v2);
+      if (!anchor) {
+        _v4.copy(_v1);
+        anchor = true;
+      }
+      // Matching beveled dark plate (the taper shell flies off as a curved-plate-sized slab).
+      const tx = p.geo === 'taper' ? _v2.x * 0.8 : _v2.x;
+      const ty = p.geo === 'taper' ? _v2.y * 0.85 : _v2.y;
+      const tz = p.geo === 'taper' ? 0.045 * e.scale : Math.max(0.03 * e.scale, Math.min(_v2.z, _v2.y, _v2.x));
+      const j0 = hash01(e.index + k, this.simTime) - 0.5;
+      const j1 = hash01(this.simTime + k, e.index + 3) - 0.5;
+      this.effects.debris.spawn(
+        _v1.x, _v1.y, _v1.z,
+        _v3.x * 3.2 + lx + j0 * 1.6, 2.4 + (j0 + j1 + 1) * 1.1, _v3.z * 3.2 + lz + j1 * 1.6,
+        tx, ty, p.geo === 'taper' ? tz : _v2.z,
+        p.base.getHex(), false, floorY, -1, 0, DEBRIS_SURFACE.METAL,
+      );
+    }
+    if (!anchor) _v4.copy(e.pos).setY(e.pos.y + 1.4 * e.scale);
+    _v2.copy(_v3).setY(0.45).normalize();
+    this.effects.burst(_v4, _v2, BURST.SPARK, 0xff8a2a);
+    this.effects.burst(_v4, _v2, BURST.BREAKER_SPARK);
+    this.renderer.flashLight(_v4, 0xff7a2a, 6, 5, 0.1);
+    this.events.onArmorStrip?.(_v4);
+  }
+
+  /** 12B-1: 1–2 orange / cyan sparks from an exposed conduit / shoulder socket every 0.35–0.65 s (≤ 40 m). */
+  private updateStripSparks(e: Enemy, simDt: number, camPos: THREE.Vector3): void {
+    e.stripSparkT -= simDt;
+    if (e.stripSparkT > 0) return;
+    e.stripSparkT = ARMOR_STRIP.SPARK_MIN_S + (ARMOR_STRIP.SPARK_MAX_S - ARMOR_STRIP.SPARK_MIN_S) * hash01(e.index + 1, this.realTime);
+    const rig = e.rig as Rig;
+    const m = e.armorStrippedMask;
+    let n = 0;
+    if (m & 1) {
+      _sparkCand[n++] = rig.sparkSrc[0];
+      _sparkCand[n++] = rig.sparkSrc[1];
+    }
+    if (m & 2) _sparkCand[n++] = rig.sparkSrc[2];
+    if (m & 4) _sparkCand[n++] = rig.sparkSrc[3];
+    if (n === 0) return;
+    const r = hash01(this.realTime, e.index + 7);
+    const k = _sparkCand[Math.min(n - 1, Math.floor(r * n))];
+    if (k < 0) return;
+    _v1.setFromMatrixPosition(rig.parts[k].socket.matrixWorld);
+    if (_v1.distanceToSquared(camPos) > ARMOR_STRIP.SPARK_CULL_M * ARMOR_STRIP.SPARK_CULL_M) return;
+    // Spray forward / up out of the open cavity (sockets: from the ball's top).
+    _v2.set(Math.sin(e.yaw) * 0.75, 0.66, Math.cos(e.yaw) * 0.75).normalize();
+    if (rig.parts[k].geo === 'sphere') _v1.y += 0.05 * e.scale;
+    else _v1.addScaledVector(_v2, 0.025 * e.scale);
+    this.effects.burst(_v1, _v2, r < 0.6 ? CONDUIT_SPARK_ORANGE : CONDUIT_SPARK_CYAN);
   }
 
   private kill(e: Enemy, head: boolean, point: THREE.Vector3, dir: THREE.Vector3, weapon: number): void {
@@ -4508,6 +4874,7 @@ export class EnemyManager {
 
   private bossKilled(e: Enemy, at: THREE.Vector3): void {
     // 240 ms near-freeze, micro zoom, frame flash, every enemy round and missile vanishes.
+    // 12B-2: the freeze is now a 450 ms / 0.18× cinematic slow-mo (HITSTOP.BOSS_KILL; mouse look stays real-time).
     this.events.onHitstop?.(HITSTOP.BOSS_KILL);
     this.renderer.postFx.frameFlash = 1;
     this.renderer.triggerChromaSpike(0.009, 400);
@@ -4518,6 +4885,9 @@ export class EnemyManager {
     this.effects.burst(at, UP, BURST.BREAK_DEBRIS, 0xffffff);
     this.effects.spawnRing(at, UP, BOSS_ACCENT, 5, 0.5, 18, 0.8);
     this.effects.spawnRing(at, UP, 0xffffff, 4, 0.5, 10, 0.5);
+    // 12B-2: 3rd gold-crimson radial ring (22 m) + sky lightning toward the wreck.
+    this.effects.spawnRing(at, UP, SPECTACLE_GOLD, 5, 0.6, 22, 1.0);
+    this.events.onSkyLightning?.(this.azimuthToward(at), SPECTACLE_LIGHTNING_S);
     this.renderer.flashLight(at, BOSS_ACCENT, 40, 40, 0.5);
     this.bossDefeated = true;
     this.boss = null;
@@ -4660,6 +5030,8 @@ export class EnemyManager {
     investigating: boolean;
     sweepT: number;
     goal: number[];
+    /** 12B-1 armour strip bits (1 chest · 2 left pauldron · 4 right pauldron). */
+    armorStrippedMask: number;
   }[] {
     const out: ReturnType<EnemyManager['debugState']> = [];
     for (const e of this.enemies) {
@@ -4683,9 +5055,76 @@ export class EnemyManager {
         investigating: e.investigating,
         sweepT: +e.investigateSweepT.toFixed(2),
         goal: [+e.investigateGoal.x.toFixed(2), +e.investigateGoal.y.toFixed(2), +e.investigateGoal.z.toFixed(2)],
+        armorStrippedMask: e.armorStrippedMask,
       });
     }
     return out;
+  }
+
+  /** Tests: the live i-th active enemy (debugState order) — `armorStrippedMask`, `rig.parts`, `rig.dDetached`, … */
+  debugEnemy(i: number): Enemy | null {
+    let k = 0;
+    for (const e of this.enemies) {
+      if (!e.active) continue;
+      if (k++ === i) return e;
+    }
+    return null;
+  }
+
+  /**
+   * Tests / Phase 13 contract: snapshot of the i-th active enemy's rig — canonical joint names and, per part, its
+   * role tag, batch instance id, glow-batch flag, geometry and detached state (0 attached · 1 debris · 2 hidden).
+   */
+  debugRig(i: number): {
+    kind: EnemyKind;
+    isBoss: boolean;
+    alive: boolean;
+    armorStrippedMask: number;
+    joints: string[];
+    parts: { role: PartRole; inst: number; glow: boolean; geo: string; detached: number }[];
+  } | null {
+    const e = this.debugEnemy(i);
+    const rig = e?.rig;
+    if (!e || !rig) return null;
+    const joints: string[] = [];
+    for (const n of CANONICAL_JOINTS) joints.push(rig.joints[n].name);
+    return {
+      kind: e.kind,
+      isBoss: e.isBoss,
+      alive: e.alive,
+      armorStrippedMask: e.armorStrippedMask,
+      joints,
+      parts: rig.parts.map((p, k) => ({ role: p.role, inst: p.inst, glow: p.glow, geo: p.geo, detached: rig.dDetached[k] })),
+    };
+  }
+
+  /**
+   * Tests: applies `dmg` to the i-th active enemy through the same {@link applyDamage} path projectiles use (body
+   * centre, shot travelling from the player). `weapon`: 0 pistol, 1 sniper, 3 grapple, 4 explosion / skill.
+   */
+  debugDamage(i: number, dmg: number, head = false, weapon = 0): boolean {
+    const e = this.debugEnemy(i);
+    if (!e || !e.alive) return false;
+    _v1.addVectors(e.pos, head ? e.headOff : e.bodyOff);
+    _v2.subVectors(_v1, this.player.position);
+    if (_v2.lengthSq() < 1e-6) _v2.set(0, 0, 1);
+    _v2.normalize();
+    _v3.copy(_v1);
+    this.applyDamage(e, dmg, head, _v3, _v2, weapon);
+    return true;
+  }
+
+  /** Tests: force-spawns one enemy of `kind` into the current sector; returns its debugState index or −1. */
+  debugSpawn(kind: EnemyKind): number {
+    const slot = this.freeSlot();
+    if (!slot || !this.spawn(kind, false)) return -1;
+    this.totalCount++;
+    let k = 0;
+    for (const e of this.enemies) {
+      if (e === slot) return k;
+      if (e.active) k++;
+    }
+    return -1;
   }
 
   /** Tests: shared stealth director timers. */

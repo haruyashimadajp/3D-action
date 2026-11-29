@@ -1417,6 +1417,10 @@ export class CityBuilder {
   private lowLatency = false;
   /** 12A-4 sky-dome horizon = scene fog colour (shared with the blimp hull's fog tint). */
   private readonly uSkyHorizon = { value: new THREE.Color(COLORS.FOG_ABYSS) };
+  /** 12B-2 sky lightning override (startRealTime, duration s, azimuth rad, active 0/1), driven by REAL time. */
+  readonly uLightningOverride = { value: new THREE.Vector4(-1e6, 0, 0, 0) };
+  /** 12B-2 real (wall-clock) seconds: the override flashes even while simTime is frozen (Photo Mode, hitstop). */
+  readonly uRealTime = { value: 0 };
   /** 12A-3.1 1 × 1 flat placeholder so the car detail samplers are always valid (headless / tests). */
   private static placeholderTex: THREE.DataTexture | null = null;
 
@@ -1694,6 +1698,20 @@ export class CityBuilder {
   setLowLatency(on: boolean): void {
     this.lowLatency = on;
     this.uMegaReflEnabled.value = this.qualityLow || this.lowLatency ? 0 : 1;
+  }
+
+  /** 12B-2 real (wall-clock) seconds for the triggered sky lightning; set every frame, in every app state. */
+  setRealTime(realTime: number): void {
+    this.uRealTime.value = realTime;
+  }
+
+  /**
+   * 12B-2 sky lightning override: a dramatic double strike toward `azimuth` (rad, world xz: direction
+   * (cos az, sin az) — i.e. `Math.atan2(dir.z, dir.x)`) lasting `duration` real seconds from the last
+   * `setRealTime()`. Used by the VALKYRIE wing break / kill and Photo Mode [L]. Zero allocations.
+   */
+  triggerLightningOverride(azimuth: number, duration = 0.45): void {
+    this.uLightningOverride.value.set(this.uRealTime.value, Math.max(0.05, duration), azimuth, 1);
   }
 
   /**
@@ -2895,6 +2913,8 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
         uMoonDir: { value: moonDir },
         uMoonColor: { value: new THREE.Color(COLORS.MOON) },
         uTime: this.uTime,
+        uLightningOverride: this.uLightningOverride,
+        uRealTime: this.uRealTime,
       },
       vertexShader: /* glsl */ `
         varying vec3 vDir;
@@ -2906,6 +2926,7 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
       `,
       fragmentShader: /* glsl */ `
         uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uMoonDir; uniform vec3 uMoonColor; uniform float uTime;
+        uniform vec4 uLightningOverride; uniform float uRealTime;
         varying vec3 vDir;
         ${GLSL_HASH}
         const vec3 GLOW_MAGENTA = ${skyGlow(CITY_FX.SKY_GLOW_MAGENTA)};
@@ -2945,6 +2966,21 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
               float dirW = pow(max(dot(hd, vec2(cos(az), sin(az))), 0.0), 7.0);
               float band = smoothstep(0.0, 0.07, y) * (1.0 - smoothstep(0.18, 0.6, y));
               col += vec3(0.5, 0.58, 0.82) * fl * dirW * band * (0.2 + cloud) * 0.5;
+            }
+          }
+          // 12B-2 triggered lightning (VALKYRIE wing break / kill, Photo Mode [L]): a brighter, closer double strike
+          // toward uLightningOverride.z, timed on REAL seconds so it still fires while simTime is frozen.
+          if (uLightningOverride.w > 0.5) {
+            float odt = uRealTime - uLightningOverride.x;
+            float od = max(uLightningOverride.y, 0.05);
+            if (odt >= 0.0 && odt < od) {
+              float ph = odt / od;
+              float ofl = (ph < 0.22 ? 1.0 - ph / 0.22 * 0.35 : 0.0) + (ph >= 0.4 && ph < 0.75 ? 0.9 * (1.0 - (ph - 0.4) / 0.35) : 0.0);
+              vec2 ohd = normalize(d.xz + vec2(1e-4));
+              float oaz = uLightningOverride.z;
+              float odir = pow(max(dot(ohd, vec2(cos(oaz), sin(oaz))), 0.0), 4.0);
+              float oband = smoothstep(-0.02, 0.06, y) * (1.0 - smoothstep(0.3, 0.85, y));
+              col += vec3(0.55, 0.62, 0.9) * ofl * (odir * oband * (0.35 + cloud) * 0.9 + 0.06 * (0.3 + cloud));
             }
           }
           vec2 sp = vec2(atan(d.z, d.x) * 180.0, y * 260.0);

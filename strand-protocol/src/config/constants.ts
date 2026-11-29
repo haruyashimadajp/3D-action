@@ -55,7 +55,10 @@ export const HITSTOP = {
   HEADSHOT_KILL: { durationMs: 52, timeScale: 0.05 },
   BT_AIR_HEADSHOT_KILL: { durationMs: 65, timeScale: 0.04 },
   SHIELD_OR_BOSS_PART_BREAK: { durationMs: 85, timeScale: 0.03 },
-  BOSS_KILL: { durationMs: 240, timeScale: 0.04 },
+  /** 12B-2: VALKYRIE-09 final kill — 450 ms cinematic slow-mo (simDt only; mouse look stays real-time). */
+  BOSS_KILL: { durationMs: 450, timeScale: 0.18 },
+  /** 12B-2: Phase 11A breach payoff — enemies stunned behind a kicked / shot door. */
+  BREACH_STUN: { durationMs: 26, timeScale: 0.08 },
 } as const satisfies Record<string, HitstopDef>;
 
 export const JUICE = {

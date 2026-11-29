@@ -74,7 +74,34 @@ export interface ViewModelFrame {
   /** 0..1 tactical-zoom blend and the gun whose zoom pivot applies (5A-1). */
   zoom: number;
   zoomGun: GunId;
+  /**
+   * 12B-3: the camera is inside an interior volume (set by main.ts each frame). The rain-wet look (gloss,
+   * droplets, streaks) dries off indoors and returns outdoors — see `stepWetAmount`.
+   */
+  indoor: boolean;
 }
+
+/** 12B-3: indoor drying rate (wetness / s, real time). */
+export const WET_DRY_RATE = 0.45;
+/** 12B-3: outdoor re-wetting rate (wetness / s, real time). */
+export const WET_REWET_RATE = 1.2;
+
+/**
+ * 12B-3: one real-time step of the view-model rain wetness (0..1): toward 0 at 0.45 /s indoors, back toward 1 at
+ * 1.2 /s outdoors. Pure (no allocation) — `ViewModelRenderer.update` uses it and tests can call it directly.
+ */
+export function stepWetAmount(current: number, indoor: boolean, realDt: number): number {
+  const c = current < 0 ? 0 : current > 1 ? 1 : current;
+  const dt = realDt > 0 ? realDt : 0;
+  return indoor ? Math.max(0, c - WET_DRY_RATE * dt) : Math.min(1, c + WET_REWET_RATE * dt);
+}
+
+/** 12B-3: MK-IV empty magazine — the ammo bar holds a visible stub (fraction) instead of collapsing to 0. */
+export const PISTOL_EMPTY_BAR_STUB = 0.22;
+/** 12B-3: MK-IV ammo-bar colour thresholds (magazine fraction): amber at or below 30 %, crimson at or below 15 %. */
+export const PISTOL_BAR_AMBER_FRAC = 0.3;
+export const PISTOL_BAR_CRIMSON_FRAC = 0.15;
+const BAR_AMBER_HEX = COLORS.NEON_AMBER;
 
 // ---------------------------------------------------------------------------------------------
 // Palette (tints multiply the zoned PBR albedo ≈ 0.4–0.5 linear)
@@ -614,6 +641,8 @@ export class ViewModelRenderer {
   private lightPeak = 5.5;
   /** 10A-3.2: K-90 post-shot barrel coil heat (1 -> 0 over 1.5 s). */
   private sniperHeat = 0;
+  /** 12B-3: rain wetness 0..1 (1 outdoors, dries toward 0 indoors) — drives `uWetAmount`. */
+  private wet = 1;
   /** 10A-3.2: Pistol 3D spent brass/rail cartridge flight progress (0..1, -1 inactive). */
   private pistolCasingT = -1;
   private triggerT = 1;
@@ -864,13 +893,17 @@ export class ViewModelRenderer {
     return lens;
   }
 
-  /** Diegetic ammo bar recessed in a bevelled housing on the left flank (length scales in the shader). */
-  private ammoHousing(kit: MeshKit, x: number, y: number, zRear: number, len: number): void {
+  /**
+   * Diegetic ammo bar recessed in a bevelled housing on the left flank (length scales in the shader).
+   * 12B-3: `anchorFront` keeps the remaining charge at the muzzle-ward end (the only part of the MK-IV bar the
+   * right glove never covers in the hip pose), so low / empty states stay readable.
+   */
+  private ammoHousing(kit: MeshKit, x: number, y: number, zRear: number, len: number, anchorFront = false): void {
     kit.add(bevelBox(0.003, 0.012, len + 0.012, 0.001), { tint: T.BLACK, zone: 3 }, at(x - 0.0006, y, zRear - len / 2));
     kit.add(bevelBox(0.0034, 0.0022, len + 0.012, 0.0008), { tint: T.GUNMETAL, zone: 0 }, at(x - 0.0012, y + 0.0058, zRear - len / 2));
     kit.add(bevelBox(0.0034, 0.0022, len + 0.012, 0.0008), { tint: T.GUNMETAL, zone: 0 }, at(x - 0.0012, y - 0.0058, zRear - len / 2));
     const bar = new THREE.BoxGeometry(0.0022, 0.0052, len);
-    kit.add(bar, { tint: 0x101214, zone: 3, glow: [0, 0, 1], anim: [zRear, 1, 0, 0] }, at(x - 0.0019, y, zRear - len / 2));
+    kit.add(bar, { tint: 0x101214, zone: 3, glow: [0, 0, 1], anim: [anchorFront ? zRear - len : zRear, 1, 0, 0] }, at(x - 0.0019, y, zRear - len / 2));
   }
 
   /**
@@ -1058,7 +1091,7 @@ export class ViewModelRenderer {
     tr.translate(0, 0.021, -0.292);
     hard.add(tr, { tint: 0x0a0c10, zone: 0, glow: [0.25, 0.7, 0] });
     // Ammo housing on the left flank of the frame.
-    this.ammoHousing(hard, -0.0158, -0.012, 0.035, 0.08);
+    this.ammoHousing(hard, -0.0158, -0.012, 0.035, 0.08, true);
     const index = this.rightHand(gear, hard, group, grip);
     this.mesh(hard, this.hardMat, 'PistolFrame', group);
     this.mesh(gear, this.gearMat, 'PistolHand', group);
@@ -1562,6 +1595,9 @@ export class ViewModelRenderer {
     this.updateKick(realDt);
     this.hardU.uWetTime.value = this.time;
     this.gearU.uWetTime.value = this.time;
+    // 12B-3: dry off indoors (0.45 /s) and re-wet outdoors (1.2 /s), real time.
+    this.wet = stepWetAmount(this.wet, f.indoor === true, realDt);
+    this.hardU.uWetAmount.value = this.gearU.uWetAmount.value = this.wet;
     for (const id of SLOT_KEYS) this.rigs[id].group.visible = id === f.slot;
     const rig = this.rigs[f.slot];
     if (f.slot !== this.lastSlot) {
@@ -1647,12 +1683,27 @@ export class ViewModelRenderer {
     const u = this.hardU;
     this.sniperHeat = Math.max(0, this.sniperHeat - realDt / 1.5);
     u.uBarrelHeat.value = f.slot === 'SNIPER' ? this.sniperHeat : 0;
+    // 12B-3: the travelling rail-coil wave only on the K-90 (the MK-IV coil slits keep their steady glow).
+    u.uCoilWave.value = f.slot === 'SNIPER' ? 1 : 0;
     const frac = f.magazine > 0 ? clamp(f.ammo / f.magazine, 0, 1) : 1;
     u.uAmmo.value = rig.hasBar ? (rt >= 0 && R.bar >= 0 ? R.bar : frac) : 1;
     u.uShells.value = rig.shells ? (rt >= 0 ? R.shells : f.ammo) : 4;
     u.uHand.value = rt >= 0 ? R.handShell : 0;
     const low = f.ammo <= Math.max(1, Math.floor(f.magazine * 0.25));
-    if (rig.hasBar && f.magazine > 0 && f.ammo <= 0) u.uBarColor.value.setRGB(0, 0, 0);
+    if (f.slot === 'PISTOL' && rig.hasBar && f.magazine > 0 && rt < 0) {
+      // 12B-3 MK-IV bar: energy cyan (> 30 %) -> amber (<= 30 %) -> pulsing crimson (<= 15 %); empty holds a
+      // visible stub pulsing bright crimson so the empty magazine is unmistakable on the frame.
+      if (f.ammo <= 0) {
+        u.uAmmo.value = PISTOL_EMPTY_BAR_STUB;
+        u.uBarColor.value.setHex(COLORS.ENEMY_DANGER).multiplyScalar(0.25 + 3.2 * (0.5 + 0.5 * Math.sin(this.time * 12)));
+      } else if (frac <= PISTOL_BAR_CRIMSON_FRAC) {
+        u.uBarColor.value.setHex(COLORS.ENEMY_DANGER).multiplyScalar(0.9 + 1.7 * (0.5 + 0.5 * Math.sin(this.time * 9)));
+      } else if (frac <= PISTOL_BAR_AMBER_FRAC) {
+        u.uBarColor.value.setHex(BAR_AMBER_HEX).multiplyScalar(2.2);
+      } else {
+        u.uBarColor.value.setHex(this.plasma ? 0xdcf2ff : this.energyHex).multiplyScalar(2.2);
+      }
+    } else if (rig.hasBar && f.magazine > 0 && f.ammo <= 0) u.uBarColor.value.setRGB(0, 0, 0);
     else if (low) u.uBarColor.value.setHex(COLORS.ENEMY_DANGER).multiplyScalar(Math.sin(this.time * 18) > 0 ? 2.6 : 0.9);
     else u.uBarColor.value.setHex(this.plasma ? 0xdcf2ff : this.energyHex).multiplyScalar(2.2);
     const S = MATERIALS.PLAYER_STRAND.emissive;
@@ -1801,6 +1852,11 @@ export class ViewModelRenderer {
   /** Reticle position (NDC) of the active holo sight — verification / HUD. */
   get holoReticleNdc(): THREE.Vector2 {
     return this.lensMat.uniforms.uReticle.value as THREE.Vector2;
+  }
+
+  /** 12B-3: current rain wetness 0..1 (main.ts drives `renderer.postFx.rainDrops = 0.6 * wetAmount`). */
+  get wetAmount(): number {
+    return this.wet;
   }
 
   /** 10A-3.2: current K-90 barrel heat (1 -> 0 over 1.5 s after firing). */

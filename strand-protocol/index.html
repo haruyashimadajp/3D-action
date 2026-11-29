@@ -264,6 +264,19 @@
       #pause-skills { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; font-family: var(--mono-font); font-size: 10px; letter-spacing: 0.1em; }
       #pause-skills span { padding: 3px 6px; border: 1px solid rgba(0, 240, 255, 0.4); color: #cffbff; }
       #pause-btns { display: flex; justify-content: center; gap: 10px; margin-top: 14px; }
+      /* 12B-4 Photo Mode: canvas-drag free camera + compact control strip ([H] toggles it). */
+      #photo { position: fixed; inset: 0; display: none; z-index: 30; cursor: grab; }
+      #photo.visible { display: block; }
+      #photo.dragging { cursor: grabbing; }
+      #photo-strip {
+        position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100vw - 32px);
+        padding: 7px 12px; font: 10px/1.5 'Rajdhani', 'Segoe UI', sans-serif; letter-spacing: 0.14em; color: rgba(232, 246, 255, 0.85);
+        background: rgba(6, 10, 18, 0.72); border: 1px solid rgba(0, 240, 255, 0.35); text-align: center; pointer-events: auto; cursor: default;
+      }
+      #photo-strip.hidden { display: none; }
+      #photo-strip b { color: #7ff6ff; font-weight: 600; }
+      #photo-status { color: #ffd27a; }
+      #photo-capture { margin-left: 8px; }
 
       /* ---------------- HUD ---------------- */
       #hud { position: fixed; inset: 0; pointer-events: none; z-index: 20; display: none; font-family: var(--mono-font); }
@@ -625,9 +638,16 @@
         <div id="pause-run"></div>
         <div id="pause-skills"></div>
         <div id="pause-btns">
+          <button id="pause-photo" class="btn" type="button">PHOTO MODE [P]</button>
           <button id="pause-fullscreen" class="btn" type="button">FULLSCREEN [F11]</button>
           <button id="pause-quit" class="btn" type="button">ABANDON RUN → TITLE</button>
         </div>
+      </div>
+    </div>
+    <div id="photo">
+      <div id="photo-strip">
+        <div><b>PHOTO MODE</b> · <span id="photo-status">CYBER NOIR · FOV 84° · ROLL 0°</span><button id="photo-capture" class="btn" type="button">CAPTURE PNG</button></div>
+        <div>DRAG LOOK · <b>WASD</b> MOVE · <b>Q / E</b> DOWN / UP · <b>SHIFT</b> FAST · <b>CTRL</b> SLOW · <b>[ ]</b> / WHEEL FOV · <b>1-5</b> FILTER · <b>Z / X</b> ROLL · <b>C</b> RESET ROLL · <b>L</b> LIGHTNING · <b>SPACE</b> CAPTURE · <b>H</b> HIDE · <b>ESC / P</b> EXIT</div>
       </div>
     </div>
     <div id="settings" class="panel">
@@ -646,6 +666,7 @@
       <div class="row"><label>LOW LATENCY</label><div class="seg" id="set-latency"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row"><label>QUALITY</label><div class="seg" id="set-quality"><button type="button" data-v="HIGH">HIGH</button><button type="button" data-v="MEDIUM">MEDIUM</button><button type="button" data-v="LOW">LOW</button></div></div>
       <div class="row"><label>SCREEN FILTER</label><div class="seg wrap" id="set-filter"><button type="button" data-v="CYBER_NOIR">CYBER NOIR</button><button type="button" data-v="NEON_OVERDRIVE">OVERDRIVE</button><button type="button" data-v="COLD_STEEL">COLD STEEL</button><button type="button" data-v="AMBER_DUST">AMBER DUST</button><button type="button" data-v="RAW">RAW</button></div></div>
+      <div class="row" title="Brief freeze-frame on hits and kills (mouse look is never slowed)"><label>HIT-STOP</label><div class="seg" id="set-hitstop"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row" title="RCAS sharpening (off on LOW)"><label>SHARPEN</label><div class="seg" id="set-sharpen"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row"><label>DYNAMIC SHADOWS</label><div class="seg" id="set-shadows"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row"><label>PERF OVERLAY</label><div class="seg" id="set-perf"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>

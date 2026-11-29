@@ -9,6 +9,13 @@
  *                                                                          └─> [worldOut] ─> [Master Compressor] ─> [Destination]
  *   [UI bus: menu ticks, skill modal, zoom servo] ─────────────────────────────────────────> [Master Compressor]
  *
+ * 12B-4 spatial interior acoustics + distant PA:
+ *   [rain, swing wind] ─> [outdoorFilter (lowpass 22 kHz)] ─> [outdoorGain 1.0] ─> [seFilter (BT lowpass)] ─> worldOut
+ *   [seBus] ─> [roomSend 0..0.24] ─> [roomReverb (0.42 s metallic / tile early reflections)] ─> worldOut
+ *   [PA chime + formant megaphone babble] ─> [paBus] ─> [pan] ─┬─> [30 % dry] ─> [outdoorFilter] (muffled indoors too)
+ *                                                               └─> [70 % wet] ─> [city convolver] ─> worldOut
+ *   `setIndoorAcoustics(indoor, openness)` glides outdoorFilter / outdoorGain / roomSend with 0.25 s target ramps.
+ *
  *  - worldOut ramps to 0 in 60 ms while PAUSED / RESULT / TITLE (rain included — 100 % silent) and back in
  *    80 ms; the BGM / heartbeat / repair schedulers stop and re-sync to the current time on resume (no burst).
  *    A hidden tab suspends the AudioContext outright. The UI bus stays live so the volume slider can be heard.
@@ -61,6 +68,75 @@ const PROP_BREAK_DEBOUNCE_S = 0.03;
 const LAYER_LEVEL: readonly number[] = [0.5, 0.78, 0.2, 0.3, 0.24];
 const BASS_PUMP: readonly number[] = [0.42, 0.72, 0.9, 1.0];
 
+// =============================================================================================
+// 12B-4 spatial interior acoustics
+// =============================================================================================
+/** Lowpass / gain / room-send targets for the outdoor ambience path at a given indoor blend. */
+export interface IndoorAcousticTargets {
+  cutoffHz: number;
+  gain: number;
+  roomSend: number;
+}
+
+/** Outdoors: rain + wind fully open, no room reverb. */
+export const OUTDOOR_CUTOFF_HZ = 22000;
+/** Intact interior: walls + glass muffle the city to 1400 Hz at −6 dB. */
+export const INDOOR_CUTOFF_HZ = 1400;
+export const INDOOR_GAIN = 0.5;
+/** Shattered window / open door: the rain rushes back in (3600 Hz at 0.72). */
+export const INDOOR_OPEN_CUTOFF_HZ = 3600;
+export const INDOOR_OPEN_GAIN = 0.72;
+/** Interior room-reverb send (sealed room). */
+export const INDOOR_ROOM_SEND = 0.24;
+/**
+ * Room send with the room fully open. Slightly lower than sealed: the broken pane / open door is an absorbing
+ * aperture that lets reflected energy escape, so the tail gets a little shorter and drier.
+ */
+export const INDOOR_OPEN_ROOM_SEND = 0.21;
+/** Glide time of `setIndoorAcoustics` — ~95 % settled after this (setTargetAtTime τ = RAMP / 3). */
+export const INDOOR_ACOUSTIC_RAMP_S = 0.25;
+/** Length of the procedural interior early-reflection impulse response. */
+export const ROOM_REVERB_LENGTH_S = 0.42;
+
+const LN_OUTDOOR_CUTOFF = Math.log(OUTDOOR_CUTOFF_HZ);
+const LN_INDOOR_CUTOFF = Math.log(INDOOR_CUTOFF_HZ);
+const LN_INDOOR_OPEN_CUTOFF = Math.log(INDOOR_OPEN_CUTOFF_HZ);
+
+/**
+ * Pure, zero-allocation mapping (writes into `out`): `indoor` 0..1 blends outdoor → interior, `openness` 0..1
+ * blends the interior between sealed and shattered / open. Cutoff is interpolated logarithmically (perceptually
+ * even sweep), gain and room send linearly. Inputs are clamped to [0, 1].
+ */
+export function indoorAcousticTargets(indoor: number, openness: number, out: IndoorAcousticTargets): IndoorAcousticTargets {
+  const i = indoor > 0 ? (indoor < 1 ? indoor : 1) : 0;
+  const o = openness > 0 ? (openness < 1 ? openness : 1) : 0;
+  const lnInterior = LN_INDOOR_CUTOFF + (LN_INDOOR_OPEN_CUTOFF - LN_INDOOR_CUTOFF) * o;
+  const gInterior = INDOOR_GAIN + (INDOOR_OPEN_GAIN - INDOOR_GAIN) * o;
+  const rInterior = INDOOR_ROOM_SEND + (INDOOR_OPEN_ROOM_SEND - INDOOR_ROOM_SEND) * o;
+  out.cutoffHz = Math.exp(LN_OUTDOOR_CUTOFF + (lnInterior - LN_OUTDOOR_CUTOFF) * i);
+  out.gain = 1 + (gInterior - 1) * i;
+  out.roomSend = rInterior * i;
+  return out;
+}
+
+/** Scratch target for `setIndoorAcoustics` (module-scoped: zero per-frame allocations). */
+const _acoustic: IndoorAcousticTargets = { cutoffHz: OUTDOOR_CUTOFF_HZ, gain: 1, roomSend: 0 };
+
+// =============================================================================================
+// 12B-4 distant dystopian PA
+// =============================================================================================
+/** Seconds of calm (allowed) exploration between PA broadcasts: uniform in [MIN, MAX]. */
+export const PA_INTERVAL_MIN_S = 28;
+export const PA_INTERVAL_MAX_S = 45;
+/** When the PA becomes allowed again (combat over / unpaused) at least this long passes before a broadcast. */
+export const PA_RESUME_MIN_S = 8;
+/** Wet share into the city convolver (the rest goes dry through the outdoor filter). */
+export const PA_WET = 0.7;
+/** PA bus level: distant — sits under rain / BGM, never masks gameplay cues. */
+const PA_LEVEL = 0.11;
+/** Chime notes C5 → G4 → E5. */
+const PA_CHIME_HZ: readonly number[] = [523.25, 392.0, 659.26];
+
 function midiHz(m: number): number {
   return 440 * Math.pow(2, (m - 69) / 12);
 }
@@ -83,6 +159,26 @@ export class AudioEngine {
   private seBus!: GainNode;
   private seFilter!: BiquadFilterNode;
   private reverbSend!: GainNode;
+  /** 1.8 s city reverb (promoted in 12B-4 so the distant PA can feed it directly). */
+  private convolver!: ConvolverNode;
+  /** 12B-4: shared rain + wind lowpass / level (muffled behind walls via `setIndoorAcoustics`). */
+  private outdoorFilter!: BiquadFilterNode;
+  private outdoorGain!: GainNode;
+  /** 12B-4: 0.42 s metallic / tile interior early reflections fed from the SE bus. */
+  private roomReverb!: ConvolverNode;
+  private roomSend!: GainNode;
+  /** Last applied acoustic targets (epsilon skip for per-frame calls). */
+  private acCutoff = OUTDOOR_CUTOFF_HZ;
+  private acGain = 1;
+  private acRoom = 0;
+  /** 12B-4 PA scheduler: allowed seconds accumulated / due threshold / previous `allowed`. */
+  private paElapsed = 0;
+  private paNext = PA_INTERVAL_MIN_S + Math.random() * (PA_INTERVAL_MAX_S - PA_INTERVAL_MIN_S);
+  private paWasAllowed = false;
+  /** Bus of the broadcast currently playing (faded out if combat starts), and its end time. */
+  private paLive: GainNode | null = null;
+  private paLiveFading = false;
+  private paBusyUntil = 0;
   private bgmBus!: GainNode;
   private bgmFilter!: BiquadFilterNode;
   private bgmShelf!: BiquadFilterNode;
@@ -241,11 +337,29 @@ export class AudioEngine {
     this.seFilter.frequency.value = AUDIO.BT_LOWPASS_OPEN_HZ;
     this.seFilter.Q.value = 0.707;
     this.seBus.connect(this.seFilter).connect(this.worldOut);
-    const convolver = c.createConvolver();
-    convolver.buffer = this.buildImpulse(c);
+    this.convolver = c.createConvolver();
+    this.convolver.buffer = this.buildImpulse(c);
     this.reverbSend = c.createGain();
     this.reverbSend.gain.value = AUDIO.REVERB_SEND;
-    this.seBus.connect(this.reverbSend).connect(convolver).connect(this.worldOut);
+    this.seBus.connect(this.reverbSend).connect(this.convolver).connect(this.worldOut);
+
+    // 12B-4: outdoor ambience path (rain / wind) → shared lowpass + level → BT lowpass.
+    this.outdoorFilter = c.createBiquadFilter();
+    this.outdoorFilter.type = 'lowpass';
+    this.outdoorFilter.frequency.value = OUTDOOR_CUTOFF_HZ;
+    this.outdoorFilter.Q.value = 0.707;
+    this.outdoorGain = c.createGain();
+    this.outdoorGain.gain.value = 1;
+    this.outdoorFilter.connect(this.outdoorGain).connect(this.seFilter);
+    // 12B-4: interior room reverb (silent outdoors: send 0).
+    this.roomReverb = c.createConvolver();
+    this.roomReverb.buffer = this.buildRoomImpulse(c);
+    this.roomSend = c.createGain();
+    this.roomSend.gain.value = 0;
+    this.seBus.connect(this.roomSend).connect(this.roomReverb).connect(this.worldOut);
+    this.acCutoff = OUTDOOR_CUTOFF_HZ;
+    this.acGain = 1;
+    this.acRoom = 0;
 
     // BGM layers → duck (sidechain feel) / drums → shelf (overdrive mix) → BT lowpass → compressor.
     this.bgmBus = c.createGain();
@@ -346,6 +460,43 @@ export class AudioEngine {
     return ir;
   }
 
+  /**
+   * 12B-4 interior IR (0.42 s, stereo): sparse early reflections off hard tile / sheet-metal walls (decorrelated
+   * L / R tap times 4–70 ms, alternating polarity) over a dense bright tail with a short 2.9 / 4.3 ms comb
+   * "flutter" for the metallic ring, decaying to silence at the end (no truncation click).
+   */
+  private buildRoomImpulse(c: AudioContext): AudioBuffer {
+    const sr = c.sampleRate;
+    const len = Math.floor(sr * ROOM_REVERB_LENGTH_S);
+    const ir = c.createBuffer(2, len, sr);
+    const a = Math.exp((-2 * Math.PI * 7500) / sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = ir.getChannelData(ch);
+      // Dense tail first.
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const u = i / len;
+        const x = (Math.random() * 2 - 1) * Math.exp(-7.5 * u) * (1 - u) * 0.35;
+        lp = (1 - a) * x + a * lp;
+        d[i] = lp;
+      }
+      // Metallic flutter: two short feed-forward combs.
+      const c1 = Math.floor(sr * (ch === 0 ? 0.0029 : 0.0031));
+      const c2 = Math.floor(sr * (ch === 0 ? 0.0043 : 0.0047));
+      for (let i = len - 1; i >= c2; i--) d[i] += 0.45 * d[i - c1] + 0.3 * d[i - c2];
+      // Discrete early reflections.
+      for (let k = 0; k < 14; k++) {
+        const ms = 4 + k * 4.6 + (Math.random() * 2 - 1) * 1.6 + ch * 0.9;
+        const idx = Math.floor((ms / 1000) * sr);
+        if (idx >= len) break;
+        const amp = (k % 2 === 0 ? 1 : -0.8) * Math.exp(-k * 0.21) * (0.75 + Math.random() * 0.25);
+        d[idx] += amp;
+        if (idx + 1 < len) d[idx + 1] += amp * 0.45;
+      }
+    }
+    return ir;
+  }
+
   private startRain(c: AudioContext): void {
     const src = c.createBufferSource();
     src.buffer = this.pink;
@@ -361,7 +512,8 @@ export class AudioEngine {
     const g = c.createGain();
     g.gain.value = AUDIO.RAIN_GAIN;
     // Ambience sits in the SE group (muffled by bullet time) without feeding the reverb.
-    src.connect(bp).connect(shelf).connect(g).connect(this.seFilter);
+    // 12B-4: via the shared outdoor filter (muffled behind walls) → seFilter.
+    src.connect(bp).connect(shelf).connect(g).connect(this.outdoorFilter);
     src.start();
   }
 
@@ -375,7 +527,7 @@ export class AudioEngine {
     this.windFilter.Q.value = 1.1;
     this.windGain = c.createGain();
     this.windGain.gain.value = 0;
-    src.connect(this.windFilter).connect(this.windGain).connect(this.seFilter);
+    src.connect(this.windFilter).connect(this.windGain).connect(this.outdoorFilter);
     src.start();
   }
 
@@ -687,6 +839,206 @@ export class AudioEngine {
     if (!c || c.state !== 'running') return (fallbackTime / beat) % 1;
     const x = (c.currentTime - this.gridOrigin) / beat;
     return ((x % 1) + 1) % 1;
+  }
+
+  // =============================================================================================
+  // 12B-4 spatial interior acoustics & distant dystopian PA
+  // =============================================================================================
+  /**
+   * 12B-4: `indoor` 0..1 (player inside an InteriorVolume) and `brokenWindowOpenness` 0..1 (a pane of that room
+   * shattered / a door open). Glides the rain + wind lowpass / level and the interior room-reverb send with
+   * `setTargetAtTime` (settled in 0.25 s). No-op before `init()`; per-frame calls with unchanged targets return
+   * after the pure helper (no automation events, no allocations).
+   */
+  setIndoorAcoustics(indoor: number, brokenWindowOpenness: number): void {
+    const c = this.ctx;
+    if (!c) return;
+    const T = indoorAcousticTargets(indoor, brokenWindowOpenness, _acoustic);
+    const dc = Math.abs(T.cutoffHz - this.acCutoff) > this.acCutoff * 1e-4;
+    const dg = Math.abs(T.gain - this.acGain) > 1e-4;
+    const dr = Math.abs(T.roomSend - this.acRoom) > 1e-4;
+    if (!dc && !dg && !dr) return;
+    const t = c.currentTime;
+    const tau = INDOOR_ACOUSTIC_RAMP_S / 3;
+    if (dc) {
+      this.outdoorFilter.frequency.setTargetAtTime(T.cutoffHz, t, tau);
+      this.acCutoff = T.cutoffHz;
+    }
+    if (dg) {
+      this.outdoorGain.gain.setTargetAtTime(T.gain, t, tau);
+      this.acGain = T.gain;
+    }
+    if (dr) {
+      this.roomSend.gain.setTargetAtTime(T.roomSend, t, tau);
+      this.acRoom = T.roomSend;
+    }
+  }
+
+  /**
+   * 12B-4 PA scheduler, called every frame. `allowed` = calm exploration (not in combat, not the boss sector,
+   * PLAYING). Allowed real time accumulates toward a random 28–45 s threshold; while not allowed (or paused /
+   * hidden) the timer is PAUSED (progress kept) and a broadcast in progress fades out in ~0.4 s. On becoming
+   * allowed again at least `PA_RESUME_MIN_S` passes before the next broadcast (never right after a fight).
+   * Zero allocations unless a broadcast fires.
+   */
+  updatePA(realDt: number, allowed: boolean): void {
+    const c = this.ctx;
+    if (!c) return;
+    if (!allowed || this.paused || this.hidden) {
+      if (this.paLive !== null && !this.paLiveFading) {
+        this.paLive.gain.setTargetAtTime(0, c.currentTime, 0.12);
+        this.paLiveFading = true;
+      }
+      this.paWasAllowed = false;
+      return;
+    }
+    if (!this.paWasAllowed) {
+      this.paWasAllowed = true;
+      if (this.paNext - this.paElapsed < PA_RESUME_MIN_S) this.paElapsed = this.paNext - PA_RESUME_MIN_S;
+    }
+    // Clamp long frames (tab throttling) so a hitch never jumps the timer.
+    this.paElapsed += realDt > 0 ? (realDt < 0.25 ? realDt : 0.25) : 0;
+    if (this.paElapsed < this.paNext) return;
+    this.paElapsed = 0;
+    this.paNext = PA_INTERVAL_MIN_S + Math.random() * (PA_INTERVAL_MAX_S - PA_INTERVAL_MIN_S);
+    this.paBroadcast();
+  }
+
+  /**
+   * 12B-4: one distant, muffled PA broadcast right now (~5–7 s): a 3-note cyber chime C5 → G4 → E5, then 3–4
+   * phrases of wordless formant babble — a sawtooth "voice" with falling phrase intonation through two hopping
+   * formant bandpasses (F1 650–950 Hz, F2 1100–2100 Hz) + sparse fricative noise, soft-clipped by the shared
+   * pre-built `softCurve` and band-limited to a 650–2100 Hz megaphone horn. Panned to a random side, 70 % wet
+   * into the city convolver and 30 % dry through the outdoor filter (so it is muffled indoors too). Ignored while
+   * another broadcast is still playing. Every node is stopped and disconnected when the broadcast ends.
+   */
+  paBroadcast(): void {
+    const c = this.can();
+    if (!c) return;
+    const now = c.currentTime;
+    // (A stamp from a disposed / re-created context lies far in the future — treat it as stale.)
+    if (this.paBusyUntil > now && this.paBusyUntil - now < 30) return;
+    const t0 = now + 0.05;
+
+    const bus = c.createGain();
+    bus.gain.value = PA_LEVEL;
+    const pan = c.createStereoPanner();
+    pan.pan.value = (Math.random() * 2 - 1) * 0.7;
+    const dry = c.createGain();
+    dry.gain.value = 1 - PA_WET;
+    const wet = c.createGain();
+    wet.gain.value = PA_WET;
+    bus.connect(pan);
+    pan.connect(dry).connect(this.outdoorFilter);
+    pan.connect(wet).connect(this.convolver);
+
+    // Cyber chime (straight into the PA bus: the horn band would swallow G4).
+    for (let k = 0; k < 3; k++) {
+      const hz = PA_CHIME_HZ[k];
+      const tk = t0 + k * 0.34;
+      this.tone(c, 'sine', hz, hz, 1.2, 0.3, bus, tk, 0.006);
+      this.fm(c, hz, hz * 3.5, 0.7, 0.8, 0.07, bus, tk);
+    }
+
+    // Megaphone horn: voice → formants → syllable envelope → soft clip → 650–2100 Hz band (+ horn honk).
+    const tp = t0 + 1.55;
+    const osc = c.createOscillator();
+    osc.type = 'sawtooth';
+    const f1 = c.createBiquadFilter();
+    f1.type = 'bandpass';
+    f1.Q.value = 6;
+    const f2 = c.createBiquadFilter();
+    f2.type = 'bandpass';
+    f2.Q.value = 8;
+    const env = c.createGain();
+    env.gain.setValueAtTime(0, t0);
+    const shaper = c.createWaveShaper();
+    shaper.curve = this.softCurve;
+    const hp = c.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 650;
+    hp.Q.value = 0.8;
+    const honk = c.createBiquadFilter();
+    honk.type = 'peaking';
+    honk.frequency.value = 1250;
+    honk.Q.value = 1.2;
+    honk.gain.value = 5;
+    const lp = c.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 2100;
+    lp.Q.value = 0.8;
+    osc.connect(f1).connect(env);
+    osc.connect(f2).connect(env);
+    env.connect(shaper).connect(hp).connect(honk).connect(lp).connect(bus);
+    // Fricatives: looping white noise gated by its own envelope into the horn.
+    const ns = c.createBufferSource();
+    ns.buffer = this.white;
+    ns.loop = true;
+    const nEnv = c.createGain();
+    nEnv.gain.setValueAtTime(0, t0);
+    ns.connect(nEnv).connect(hp);
+
+    let tt = tp;
+    const phrases = 3 + (Math.random() < 0.5 ? 1 : 0);
+    osc.frequency.setValueAtTime(170, tp);
+    f1.frequency.setValueAtTime(750, tp);
+    f2.frequency.setValueAtTime(1500, tp);
+    for (let p = 0; p < phrases; p++) {
+      const syl = 4 + Math.floor(Math.random() * 4);
+      const base = 160 + Math.random() * 30;
+      for (let s = 0; s < syl; s++) {
+        const last = s === syl - 1;
+        const dur = 0.075 + Math.random() * 0.085 + (last ? 0.12 : 0);
+        // Announcer cadence: declining pitch across the phrase, slight per-syllable jitter, a dip on the last.
+        const pitch = base * (1 - 0.2 * (s / syl)) * (1 + (Math.random() * 2 - 1) * 0.045) * (last ? 0.92 : 1);
+        const peak = 2.4 + Math.random() * 0.8;
+        osc.frequency.linearRampToValueAtTime(pitch, tt + dur * 0.3);
+        f1.frequency.linearRampToValueAtTime(650 + Math.random() * 300, tt + dur * 0.35);
+        f2.frequency.linearRampToValueAtTime(1100 + Math.random() * 1000, tt + dur * 0.35);
+        env.gain.setValueAtTime(0, tt);
+        env.gain.linearRampToValueAtTime(peak, tt + 0.018);
+        env.gain.linearRampToValueAtTime(peak * 0.8, tt + dur * 0.7);
+        env.gain.linearRampToValueAtTime(0, tt + dur);
+        if (Math.random() < 0.3) {
+          nEnv.gain.setValueAtTime(0, tt);
+          nEnv.gain.linearRampToValueAtTime(0.32, tt + 0.012);
+          nEnv.gain.linearRampToValueAtTime(0, tt + 0.055);
+        }
+        tt += dur + (Math.random() < 0.25 ? 0.03 + Math.random() * 0.05 : 0.012);
+      }
+      tt += 0.35 + Math.random() * 0.25;
+    }
+    const end = tt + 0.05;
+    osc.start(tp);
+    osc.stop(end);
+    ns.start(tp, Math.random() * Math.max(0, this.white.duration - 0.5));
+    ns.stop(end);
+
+    this.seVoices++;
+    this.paLive = bus;
+    this.paLiveFading = false;
+    this.paBusyUntil = end;
+    osc.onended = (): void => {
+      this.seVoices = Math.max(0, this.seVoices - 1);
+      if (this.paLive === bus) {
+        this.paLive = null;
+        this.paLiveFading = false;
+      }
+      osc.disconnect();
+      ns.disconnect();
+      nEnv.disconnect();
+      f1.disconnect();
+      f2.disconnect();
+      env.disconnect();
+      shaper.disconnect();
+      hp.disconnect();
+      honk.disconnect();
+      lp.disconnect();
+      bus.disconnect();
+      pan.disconnect();
+      dry.disconnect();
+      wet.disconnect();
+    };
   }
 
   // =============================================================================================
@@ -1376,6 +1728,12 @@ export class AudioEngine {
     this.noise(c, 'lowpass', 1100, 180, 0.7, 0.65, 0.55, p, t, 0.003, this.softCurve);
   }
 
+  /**
+   * VALKYRIE-09 kill. 12B-2 enrichment: a second, deeper sub-bass drop (64 → 24 Hz, 2.6 s) entering 0.14 s in,
+   * once the first 140 → 20 Hz drop has decayed to about half (the summed peak stays at the original ~0.8 —
+   * same limiter budget), and a shimmering harmonic sustain: D-major partials 4–12 of D3 as detuned sine pairs
+   * (~2–6 Hz beating = shimmer without LFO nodes) swelling in over 0.4 s, one of each pair into the city reverb.
+   */
   bossKill(pos: THREE.Vector3): void {
     const c = this.can(true);
     if (!c) return;
@@ -1385,6 +1743,17 @@ export class AudioEngine {
     const p = this.panner(c, pos, false, this.seBus);
     this.noise(c, 'highpass', 4000, 1400, 0.6, 0.8, 0.3, p, t + 0.05);
     for (let i = 0; i < 3; i++) this.tone(c, 'sine', midiHz(62 + i * 7), midiHz(62 + i * 7), 2.4, 0.08, this.clearBus, t + 0.25 + i * 0.06, 0.01);
+    // 12B-2: deeper sub-bass drop (soft-driven so it reads on small speakers via its harmonics).
+    this.tone(c, 'sine', 64, 24, 2.6, 0.4, this.clearBus, t + 0.14, 0.03, this.softCurve);
+    // 12B-2: shimmering harmonic sustain (partials 4, 6, 8, 10, 12 of D3).
+    const d3 = midiHz(50);
+    for (let k = 0; k < 5; k++) {
+      const hz = d3 * (4 + k * 2);
+      const tk = t + 0.4 + k * 0.07;
+      const amp = 0.026 - k * 0.003;
+      this.tone(c, 'sine', hz, hz, 3.4, amp, this.clearBus, tk, 0.4);
+      this.tone(c, 'sine', hz * 1.0035, hz * 1.0035, 3.6, amp * 0.9, this.reverbSend, tk + 0.02, 0.45);
+    }
   }
 
   /** Enemy gunfire from its muzzle (spatial). */

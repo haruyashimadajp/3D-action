@@ -224,6 +224,13 @@ export interface KitUniforms {
   uUpView: { value: THREE.Vector3 };
   /** 10A-3.2: K-90 post-shot barrel coil heat (1 -> 0 over 1.5 s, white-cyan -> deep cyan). */
   uBarrelHeat: { value: number };
+  /**
+   * 12B-3: rain wetness 0..1 (gloss, droplets and streaks). 1 outdoors; `ViewModelRenderer` ramps it toward 0
+   * indoors (0.45 /s) and back to 1 outdoors (1.2 /s).
+   */
+  uWetAmount: { value: number };
+  /** 12B-3: K-90 rail-coil travelling wave on (1, sniper drawn) / off (0) — gates the wave to the barrel coil. */
+  uCoilWave: { value: number };
 }
 
 export function createKitUniforms(): KitUniforms {
@@ -238,6 +245,8 @@ export function createKitUniforms(): KitUniforms {
     uWetTime: { value: 0 },
     uUpView: { value: new THREE.Vector3(0, 1, 0) },
     uBarrelHeat: { value: 0 },
+    uWetAmount: { value: 1.0 },
+    uCoilWave: { value: 0 },
   };
 }
 
@@ -266,6 +275,8 @@ export function kitMaterial(tex: PbrTextureSet, u: KitUniforms, key: string, nor
         varying float vZone;
         varying vec3 vGlow;
         varying vec2 vKitUv;
+        // 12B-3: mesh-local z (gun space, -z = muzzle-ward) for the K-90 rail-coil travelling wave.
+        varying float vLocalZ;
         uniform float uAmmo;
         uniform float uShells;
         uniform float uClaw;
@@ -276,12 +287,14 @@ export function kitMaterial(tex: PbrTextureSet, u: KitUniforms, key: string, nor
         vGlow = aGlow;
         vKitUv = uv;
         // Diegetic ammo bar: length follows the magazine (anchored at its rear end).
+        // 12B-3: the anchor is aAnim.x - the MK-IV bar anchors at its front end instead (stays visible past the glove).
         if (aAnim.y > 0.5) transformed.z = aAnim.x + (transformed.z - aAnim.x) * max(uAmmo, 1e-4);
         // Side-saddle shells beyond the loaded count collapse out of sight.
         if (aAnim.w > 1.5) { if (uHand < 0.5) transformed = vec3(0.0, -50.0, 0.0); }
         else if (aAnim.w > 0.5 && aAnim.z > uShells - 0.5) transformed = vec3(0.0, -50.0, 0.0);
         // Anchor claws open radially (tips more than roots).
-        if (aAnim.w < -0.5) transformed.xy *= 1.0 + uClaw * clamp(-transformed.z * 22.0, 0.0, 1.6);`);
+        if (aAnim.w < -0.5) transformed.xy *= 1.0 + uClaw * clamp(-transformed.z * 22.0, 0.0, 1.6);
+        vLocalZ = transformed.z;`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
         uniform vec3 uEnergy;
@@ -290,10 +303,13 @@ export function kitMaterial(tex: PbrTextureSet, u: KitUniforms, key: string, nor
         uniform vec3 uBarColor;
         uniform float uWetTime;
         uniform vec3 uUpView;
+        uniform float uWetAmount;
+        uniform float uCoilWave;
         varying vec3 vSurf;
         varying float vZone;
         varying vec3 vGlow;
-        varying vec2 vKitUv;`)
+        varying vec2 vKitUv;
+        varying float vLocalZ;`)
       .replace('#include <map_fragment>', `
         float kZ = floor(vZone + 0.5);
         vec2 kUv = vec2(mod(kZ, 2.0), 1.0 - floor(kZ / 2.0 + 0.01)) * 0.5 + 0.008 + fract(vKitUv) * 0.484;
@@ -308,7 +324,8 @@ export function kitMaterial(tex: PbrTextureSet, u: KitUniforms, key: string, nor
         // 7B-7 rain-wet clear coat: up-facing metal / carbon surfaces turn glossier.
         float kWetUp = smoothstep(0.3, 0.7, dot(normalize(vNormal), uUpView));
         float kWetMat = max(step(0.35, metalnessFactor), step(1.5, kZ) * step(kZ, 2.5));
-        float kWet = kWetUp * kWetMat;
+        // 12B-3: the whole wet look (gloss, drops, streaks) fades with uWetAmount (dries indoors).
+        float kWet = kWetUp * kWetMat * uWetAmount;
         roughnessFactor = mix(roughnessFactor, max(roughnessFactor * 0.55, 0.06), kWet);`)
       .replace('#include <normal_fragment_maps>', `
         {
@@ -317,16 +334,34 @@ export function kitMaterial(tex: PbrTextureSet, u: KitUniforms, key: string, nor
           normal = normalize(tbn * mapN);
         }`)
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        vec3 coilEnergy = mix(uEnergy, vec3(0.92, 0.99, 1.0), uBarrelHeat * step(0.05, vGlow.y));
-        totalEmissiveRadiance += coilEnergy * (vGlow.x + vGlow.y * (uCharge + uBarrelHeat * 1.65)) + uBarColor * vGlow.z + vColor.rgb * vSurf.z;
+        // 12B-3: K-90 rail coil (charge-modulated glow on the barrel, gun z < -0.3) carries a wave travelling
+        // muzzle-ward (-z); the post-shot heat flare rides the same wave and its crests go white-hot.
+        float kCoil = step(0.05, vGlow.y);
+        float kCoilMask = uCoilWave * kCoil * (1.0 - step(-0.3, vLocalZ));
+        float kCoilSin = sin(-vLocalZ * 26.0 - uWetTime * 11.0);
+        float kCoilWave = mix(1.0, 0.78 + 0.22 * kCoilSin, kCoilMask);
+        float kCoilHot = uBarrelHeat * kCoil * (1.0 - 0.35 * kCoilMask * (0.5 - 0.5 * kCoilSin));
+        vec3 coilEnergy = mix(uEnergy, vec3(0.92, 0.99, 1.0), kCoilHot);
+        totalEmissiveRadiance += coilEnergy * (vGlow.x + vGlow.y * (uCharge + uBarrelHeat * 1.65) * kCoilWave) + uBarColor * vGlow.z + vColor.rgb * vSurf.z;
         // 7B-7: tiny bright droplets beading on the wet top surfaces, slowly creeping and refreshing.
+        // 12B-3: plus sliding streaks - each drop drags a thin trailing tail along +df.y (up the UV, behind the
+        // creeping drop) on top and side faces; metal / carbon only (kWetMat), faded by uWetAmount.
+        // Strict GLSL ES 3.00: every smoothstep has edge0 < edge1 (falloffs are written 1.0 - smoothstep(lo, hi, x)).
         {
           vec2 dc = vKitUv * 46.0 + vec2(0.0, uWetTime * 0.35);
           vec2 di = floor(dc);
           float dh = fract(sin(dot(di, vec2(12.9898, 78.233))) * 43758.5453);
-          vec2 df = fract(dc) - vec2(0.3 + 0.4 * fract(dh * 7.1), 0.3 + 0.4 * fract(dh * 3.7));
-          float drop = step(0.93, dh) * smoothstep(0.12, 0.02, length(df)) * (0.5 + 0.5 * sin(uWetTime * 1.3 + dh * 30.0));
-          totalEmissiveRadiance += vec3(0.75, 0.85, 1.0) * drop * kWet * 0.35;
+          // Drop centre: x 0.3-0.7, y 0.25-0.55 so the 0.42 tail always ends inside its own cell.
+          vec2 df = fract(dc) - vec2(0.3 + 0.4 * fract(dh * 7.1), 0.25 + 0.3 * fract(dh * 3.7));
+          float kDropOn = step(0.93, dh);
+          float drop = kDropOn * (1.0 - smoothstep(0.02, 0.12, length(df))) * (0.5 + 0.5 * sin(uWetTime * 1.3 + dh * 30.0));
+          float kWetSide = smoothstep(-0.15, 0.45, dot(normalize(vNormal), uUpView));
+          float streak = kDropOn
+            * (1.0 - smoothstep(0.01, 0.045, abs(df.x)))
+            * smoothstep(0.02, 0.14, df.y)
+            * (1.0 - smoothstep(0.14, 0.42, df.y));
+          float wetVis = (drop + streak * 0.65) * kWetSide * kWetMat * uWetAmount;
+          totalEmissiveRadiance += vec3(0.75, 0.85, 1.0) * wetVis * 0.35;
         }`);
   };
   mat.customProgramCacheKey = () => `strand-vmkit-${key}`;

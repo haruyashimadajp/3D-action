@@ -553,6 +553,8 @@ export interface SaveSettings {
   filter: ScreenFilterId;
   /** 12A-4 RCAS contrast-adaptive sharpening inside KineticPostFX (default true; compiled out on LOW). */
   sharpen: boolean;
+  /** 12B-2 micro hit-stop on hits / kills / boss kill (default true). Mouse look is never time-scaled. */
+  microHitstop: boolean;
 }
 
 export interface SaveData {
@@ -594,6 +596,7 @@ export function defaultSave(): SaveData {
       showPerf: false,
       filter: 'CYBER_NOIR',
       sharpen: true,
+      microHitstop: true,
     },
   };
 }
@@ -648,6 +651,8 @@ export function sanitizeSave(raw: unknown): SaveData {
       filter: pick(st.filter, SCREEN_FILTER_IDS, 'CYBER_NOIR'),
       // 12A-4: older saves predate the toggle — anything but an explicit boolean falls back to ON.
       sharpen: typeof st.sharpen === 'boolean' ? st.sharpen : d.settings.sharpen,
+      // 12B-2: older saves predate the toggle — anything but an explicit boolean falls back to ON.
+      microHitstop: typeof st.microHitstop === 'boolean' ? st.microHitstop : d.settings.microHitstop,
     },
   };
 }

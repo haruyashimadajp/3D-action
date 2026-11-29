@@ -66,6 +66,7 @@ import { Renderer } from './engine/Renderer';
 import { getProceduralTextures } from './engine/ProceduralTextures';
 import { InputManager } from './engine/InputManager';
 import { CityBuilder, type LightningSample, type SectorLayout, blimpPose, lightningAt } from './world/CityBuilder';
+import { queryIndoor, type IndoorResult } from './world/IndoorQuery';
 import { ThunderScheduler } from './world/CityAtmosphere';
 import { PhysicsWorld, createRayHit, createTargetHit, type HitboxTarget } from './world/PhysicsWorld';
 import { EffectsPool, BURST, type ProjectileImpact, type ProjectileOwner, type ProjectileSpec } from './entities/EffectsPool';
@@ -85,6 +86,13 @@ export class GameClock {
   bulletTimeScale = 1.0;
   private hitstopRemainingMs = 0;
   private hitstopScale = 1.0;
+  /**
+   * 12B-2: a weaker but longer hitstop that arrived during a stronger one (e.g. the 450 ms / 0.18 boss slow-mo
+   * right after an 85 ms / 0.03 wing-break freeze). Its window runs concurrently and takes over when the strong
+   * one expires, so it is never dropped.
+   */
+  private pendingRemainingMs = 0;
+  private pendingScale = 1.0;
   /** Accumulated scaled simulation time (s). */
   simTime = 0;
   /** Accumulated real time (s). */
@@ -94,8 +102,22 @@ export class GameClock {
   hitstop(def: HitstopDef): void {
     if (def.durationMs <= 0) return;
     if (this.hitstopRemainingMs <= 0 || def.timeScale <= this.hitstopScale) {
+      // A weaker hitstop that would outlast the new stronger one keeps running underneath it: the stronger one
+      // only lasts its own duration, then the weaker window resumes for whatever is left of it.
+      if (this.hitstopRemainingMs > def.durationMs && def.timeScale < this.hitstopScale) {
+        this.queueHitstop(this.hitstopScale, this.hitstopRemainingMs);
+        this.hitstopRemainingMs = def.durationMs;
+      } else this.hitstopRemainingMs = Math.max(this.hitstopRemainingMs, def.durationMs);
       this.hitstopScale = def.timeScale;
-      this.hitstopRemainingMs = Math.max(this.hitstopRemainingMs, def.durationMs);
+    } else if (def.durationMs > this.hitstopRemainingMs) {
+      this.queueHitstop(def.timeScale, def.durationMs);
+    }
+  }
+
+  private queueHitstop(scale: number, ms: number): void {
+    if (ms > this.pendingRemainingMs || this.pendingRemainingMs <= 0) {
+      this.pendingScale = scale;
+      this.pendingRemainingMs = ms;
     }
   }
 
@@ -112,9 +134,17 @@ export class GameClock {
     const scaled = realDt * this.timeScale;
     this.realTime += realDt;
     this.simTime += scaled;
+    if (this.pendingRemainingMs > 0) this.pendingRemainingMs = Math.max(0, this.pendingRemainingMs - realDt * 1000);
     if (this.hitstopRemainingMs > 0) {
       this.hitstopRemainingMs = Math.max(0, this.hitstopRemainingMs - realDt * 1000);
-      if (this.hitstopRemainingMs === 0) this.hitstopScale = 1.0;
+      if (this.hitstopRemainingMs === 0) {
+        // Hand over to a still-running weaker window (boss slow-mo), otherwise back to real speed.
+        if (this.pendingRemainingMs > 0) {
+          this.hitstopScale = this.pendingScale;
+          this.hitstopRemainingMs = this.pendingRemainingMs;
+          this.pendingRemainingMs = 0;
+        } else this.hitstopScale = 1.0;
+      }
     }
     return scaled;
   }
@@ -292,7 +322,7 @@ class AttractCamera {
 // ---------------------------------------------------------------------------
 // Application
 // ---------------------------------------------------------------------------
-type AppState = 'TITLE' | 'PLAYING' | 'PAUSED' | 'SKILL' | 'TRANSITION' | 'RESULT';
+type AppState = 'TITLE' | 'PLAYING' | 'PAUSED' | 'SKILL' | 'TRANSITION' | 'RESULT' | 'PHOTO';
 
 const _lookDelta = { yaw: 0, pitch: 0 };
 /** 10D-1 non-lethal traffic bump impulse (scratch). */
@@ -303,6 +333,15 @@ const _sparkDir = new THREE.Vector3();
 const _dripPos = new THREE.Vector3();
 const DOWN = new THREE.Vector3(0, -1, 0);
 const _lateLookDelta = { yaw: 0, pitch: 0 };
+/** 12B-4 Photo Mode scratch (zero per-frame allocations). */
+const _photoMove = new THREE.Vector3();
+const _photoEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+/** 12B-4 Photo Mode free-cam limits: x / z within the district (±LEVEL.HALF_EXTENT_M), y in [0.6, 110] m. */
+const PHOTO = { Y_MIN: 0.6, Y_MAX: 110, SPEED: 7, FAST: 4, SLOW: 0.25, FOV_MIN: 35, FOV_MAX: 105, ROLL_MAX_DEG: 25, LOOK_RAD_PER_PX: 0.0026 } as const;
+/** 12B-4 the 5 live screen filters, in Photo Mode key order [1]–[5]. */
+const PHOTO_FILTERS: readonly ScreenFilterId[] = ['CYBER_NOIR', 'NEON_OVERDRIVE', 'COLD_STEEL', 'AMBER_DUST', 'RAW'];
+/** 12B-3 indoor query result (scratch). */
+const _indoor: IndoorResult = { indoor: false, openness: 0, room: -1 };
 /** 11A-2 interact scratch (zero per-frame allocations). */
 const _iFwd = new THREE.Vector3();
 /** `kickDoor` sentinel: the pending kick targets props (no door in view). */
@@ -403,6 +442,24 @@ class App {
   private readonly prevCamPos = new THREE.Vector3();
   /** 10D-5: the camera teleported (sector build / spawn / title / fixed view) — skip one frame of rain-smear velocity. */
   private camSnapped = true;
+  /** 12B real (wall-clock) seconds, advancing in every state (sky lightning override in Photo Mode / pause). */
+  private wallTime = 0;
+  /** 12B-3 / 12B-4 indoor state of the camera this frame (interior AABB) and its room's breach openness (0..1). */
+  private indoor = false;
+  private indoorOpenness = 0;
+  /** 12B-4 Photo Mode free camera (saved player camera restored verbatim on exit). */
+  private readonly photo = {
+    savedPos: new THREE.Vector3(),
+    savedQuat: new THREE.Quaternion(),
+    savedFov: 84,
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    fov: 84,
+    filter: 0,
+    dragging: false,
+    keys: { KeyW: false, KeyA: false, KeyS: false, KeyD: false, KeyQ: false, KeyE: false, ShiftLeft: false, ShiftRight: false, ControlLeft: false, ControlRight: false } as Record<string, boolean>,
+  };
   /** 12A-1: sector whose palette the PMREM environment was last baked for (0 = constructor default). */
   private envSector = 0;
   /** 10D-4 breaker spark cadence (sim time of each node's next burst), canopy-drip cursor, thunder scheduler. */
@@ -542,7 +599,18 @@ class App {
     });
     this.hud = new HudManager();
     this.enemies = new EnemyManager(this.renderer.scene, this.physics, this.effects, this.player, this.renderer, {
-      onHitstop: (def: HitstopDef) => this.clock.hitstop(def),
+      // 12B-2: the micro hit-stop setting gates every GameClock.hitstop (simDt only; mouse look stays real-time).
+      onHitstop: (def: HitstopDef) => {
+        if (this.store.data.settings.microHitstop) this.clock.hitstop(def);
+      },
+      // 12B-1 armour plate sheared off a humanoid: metal plate-shear crunch at the plate.
+      onArmorStrip: (pos) => audio.propBreak(pos, 'METAL'),
+      // 12B-2 VALKYRIE wing break / kill: real-time sky lightning override + an immediate thunder crack.
+      // EnemyManager reports a yaw-style azimuth (atan2(dx, dz), +Z forward); the sky expects atan2(dz, dx).
+      onSkyLightning: (azimuth, durationS) => {
+        this.city.triggerLightningOverride(Math.PI / 2 - azimuth, durationS);
+        audio.thunderRumble(Math.sin(azimuth - this.player.yaw), 1);
+      },
       onHitMarker: (kind) => this.onHitMarker(kind),
       onKill: (info) => this.onKill(info),
       onGraze: () => this.onGraze(),
@@ -746,6 +814,12 @@ class App {
       this.input.requestPointerLock();
     });
     document.getElementById('pause-quit')?.addEventListener('click', () => this.returnToTitle());
+    // 12B-4 Photo Mode: pause-menu button or [P] while PAUSED (the button must not bubble into "click to resume").
+    document.getElementById('pause-photo')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.enterPhotoMode();
+    });
+    this.bindPhotoMode();
     this.input.onPointerLockChange((locked) => {
       if (locked && this.state === 'PAUSED') this.setState('PLAYING');
       else if (!locked && this.state === 'PLAYING') this.setState('PAUSED');
@@ -915,7 +989,7 @@ class App {
     if (playing) this.input.clearActions();
     this.input.setUnloadGuard(s !== 'TITLE');
     // 5A-2: rain, wind, BGM and every world SE are fully silent while paused, on the result screen and title.
-    this.audio.setPaused(s === 'PAUSED' || s === 'RESULT' || s === 'TITLE');
+    this.audio.setPaused(s === 'PAUSED' || s === 'RESULT' || s === 'TITLE' || s === 'PHOTO');
     if (!playing) this.thunder.reset();
     const pause = document.getElementById('pause');
     pause?.classList.toggle('visible', s === 'PAUSED');
@@ -923,13 +997,209 @@ class App {
     document.getElementById('title')?.classList.toggle('playing', s !== 'TITLE');
     // 5B-5: the title uses right-side drawers (SETTINGS / PROTOCOL buttons); the pause screen shows settings.
     this.hud.showPanels(s === 'PAUSED' && !this.pauseMini, false, s === 'TITLE');
-    this.hud.setVisible(s !== 'TITLE');
+    this.hud.setVisible(s !== 'TITLE' && s !== 'PHOTO');
     this.hud.setDim(s === 'SKILL' || s === 'RESULT');
     // 10B-2: the pulse-scan radar is live only while PLAYING (no sweep, blip fade, redraw or ping otherwise).
     this.hud.setRadarFrozen(!playing);
-    this.viewModel.root.visible = s !== 'TITLE';
+    this.viewModel.root.visible = s !== 'TITLE' && s !== 'PHOTO';
+    // 12B-4 Photo Mode overlay (canvas-drag look surface + control strip).
+    document.getElementById('photo')?.classList.toggle('visible', s === 'PHOTO');
     if (playing) (document.activeElement as HTMLElement | null)?.blur?.();
     if (s === 'PAUSED') this.refreshPauseInfo();
+  }
+
+  // =============================================================================================
+  // 12B-3 / 12B-4 indoor query & Photo Mode
+  // =============================================================================================
+  /** Camera inside an interior AABB? + that room's openness (open / breached door or shattered pane). */
+  private updateIndoor(p: THREE.Vector3): void {
+    queryIndoor(this.layout.interiors, p.x, p.y, p.z, this.destructibles, _indoor);
+    this.indoor = _indoor.indoor;
+    this.indoorOpenness = _indoor.openness;
+  }
+
+  /** PAUSED → PHOTO: save the exact player camera and hand the view to the free camera. */
+  private enterPhotoMode(): void {
+    if (this.state !== 'PAUSED') return;
+    const cam = this.renderer.camera;
+    const ph = this.photo;
+    ph.savedPos.copy(cam.position);
+    ph.savedQuat.copy(cam.quaternion);
+    ph.savedFov = cam.fov;
+    _photoEuler.setFromQuaternion(cam.quaternion, 'YXZ');
+    ph.yaw = _photoEuler.y;
+    ph.pitch = _photoEuler.x;
+    ph.roll = 0;
+    ph.fov = clamp(cam.fov, PHOTO.FOV_MIN, PHOTO.FOV_MAX);
+    ph.filter = Math.max(0, PHOTO_FILTERS.indexOf(this.renderer.getFilter()));
+    ph.dragging = false;
+    for (const k in ph.keys) ph.keys[k] = false;
+    this.setState('PHOTO');
+    this.updatePhotoStatus();
+  }
+
+  /** PHOTO → PAUSED: restore the player camera verbatim and the player's own screen filter. */
+  private exitPhotoMode(): void {
+    if (this.state !== 'PHOTO') return;
+    const cam = this.renderer.camera;
+    const ph = this.photo;
+    cam.position.copy(ph.savedPos);
+    cam.quaternion.copy(ph.savedQuat);
+    this.renderer.setFov(ph.savedFov);
+    cam.updateMatrixWorld();
+    ph.dragging = false;
+    document.getElementById('photo')?.classList.remove('dragging');
+    this.applySetting('filter');
+    this.setState('PAUSED');
+  }
+
+  /** Free-fly camera: WASD along the view, Q / E down / up, Shift fast, Ctrl slow; clamped to the district. */
+  private updatePhotoCamera(realDt: number, cam: THREE.PerspectiveCamera): void {
+    const ph = this.photo;
+    const k = ph.keys;
+    const sp = PHOTO.SPEED * (k.ShiftLeft || k.ShiftRight ? PHOTO.FAST : 1) * (k.ControlLeft || k.ControlRight ? PHOTO.SLOW : 1) * realDt;
+    const cy = Math.cos(ph.yaw);
+    const sy = Math.sin(ph.yaw);
+    const cp = Math.cos(ph.pitch);
+    const f = (k.KeyW ? 1 : 0) - (k.KeyS ? 1 : 0);
+    const r = (k.KeyD ? 1 : 0) - (k.KeyA ? 1 : 0);
+    const u = (k.KeyE ? 1 : 0) - (k.KeyQ ? 1 : 0);
+    _photoMove.set(-sy * cp * f + cy * r, Math.sin(ph.pitch) * f + u, -cy * cp * f - sy * r);
+    cam.position.addScaledVector(_photoMove, sp);
+    const H = LEVEL.HALF_EXTENT_M;
+    cam.position.set(clamp(cam.position.x, -H, H), clamp(cam.position.y, PHOTO.Y_MIN, PHOTO.Y_MAX), clamp(cam.position.z, -H, H));
+    cam.rotation.set(ph.pitch, ph.yaw, ph.roll, 'YXZ');
+    this.renderer.setFov(ph.fov);
+    cam.updateMatrixWorld();
+  }
+
+  /** Synchronous capture: render this exact frame, then read it back before the drawing buffer is cleared. */
+  private capturePhoto(): void {
+    if (this.state !== 'PHOTO') return;
+    this.renderer.render();
+    const url = this.renderer.renderer.domElement.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `strand-protocol-${this.layout.sector.name.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase()}-${Date.now()}.png`;
+    a.click();
+    this.audio.uiTick();
+  }
+
+  private updatePhotoStatus(): void {
+    const el = document.getElementById('photo-status');
+    if (!el) return;
+    const ph = this.photo;
+    const label = SCREEN_FILTERS.find((x) => x.id === PHOTO_FILTERS[ph.filter])?.label ?? PHOTO_FILTERS[ph.filter];
+    el.textContent = `${label.toUpperCase()} · FOV ${Math.round(ph.fov)}° · ROLL ${Math.round(ph.roll / DEG2RAD)}°`;
+  }
+
+  /** Photo Mode controls: keyboard (window), canvas-drag look + wheel FOV (overlay), capture button. */
+  private bindPhotoMode(): void {
+    const ph = this.photo;
+    const overlay = document.getElementById('photo');
+    const strip = document.getElementById('photo-strip');
+    window.addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement) return;
+      if (this.state === 'PAUSED' && e.code === 'KeyP' && !e.repeat) {
+        e.preventDefault();
+        this.enterPhotoMode();
+        return;
+      }
+      if (this.state !== 'PHOTO') return;
+      if (e.code in ph.keys) {
+        ph.keys[e.code] = true;
+        e.preventDefault();
+        return;
+      }
+      if (e.repeat && e.code !== 'BracketLeft' && e.code !== 'BracketRight' && e.code !== 'KeyZ' && e.code !== 'KeyX') return;
+      let handled = true;
+      switch (e.code) {
+        case 'Escape':
+        case 'KeyP':
+          this.exitPhotoMode();
+          break;
+        case 'Digit1':
+        case 'Digit2':
+        case 'Digit3':
+        case 'Digit4':
+        case 'Digit5':
+          ph.filter = Number(e.code.slice(5)) - 1;
+          this.renderer.setFilter(PHOTO_FILTERS[ph.filter]);
+          break;
+        case 'BracketLeft':
+          ph.fov = clamp(ph.fov - 2.5, PHOTO.FOV_MIN, PHOTO.FOV_MAX);
+          break;
+        case 'BracketRight':
+          ph.fov = clamp(ph.fov + 2.5, PHOTO.FOV_MIN, PHOTO.FOV_MAX);
+          break;
+        case 'KeyZ':
+          ph.roll = clamp(ph.roll - 2.5 * DEG2RAD, -PHOTO.ROLL_MAX_DEG * DEG2RAD, PHOTO.ROLL_MAX_DEG * DEG2RAD);
+          break;
+        case 'KeyX':
+          ph.roll = clamp(ph.roll + 2.5 * DEG2RAD, -PHOTO.ROLL_MAX_DEG * DEG2RAD, PHOTO.ROLL_MAX_DEG * DEG2RAD);
+          break;
+        case 'KeyC':
+          ph.roll = 0;
+          break;
+        case 'KeyL':
+          // Strike toward the view direction: world forward (−sin yaw, −cos yaw) → atan2(z, x).
+          this.city.triggerLightningOverride(Math.atan2(-Math.cos(ph.yaw), -Math.sin(ph.yaw)), 0.45);
+          break;
+        case 'Space':
+          this.capturePhoto();
+          break;
+        case 'KeyH':
+          strip?.classList.toggle('hidden');
+          break;
+        default:
+          handled = false;
+      }
+      if (handled) {
+        e.preventDefault();
+        this.updatePhotoStatus();
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code in ph.keys) ph.keys[e.code] = false;
+    });
+    window.addEventListener('blur', () => {
+      for (const k in ph.keys) ph.keys[k] = false;
+    });
+    document.getElementById('photo-capture')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.capturePhoto();
+    });
+    if (!overlay) return;
+    // Direct canvas-drag look (no pointer lock: Esc stays free to leave Photo Mode).
+    overlay.addEventListener('pointerdown', (e) => {
+      if (this.state !== 'PHOTO' || (e.target instanceof Element && e.target.closest('#photo-strip'))) return;
+      ph.dragging = true;
+      overlay.classList.add('dragging');
+      overlay.setPointerCapture(e.pointerId);
+    });
+    overlay.addEventListener('pointermove', (e) => {
+      if (!ph.dragging || this.state !== 'PHOTO') return;
+      const k = PHOTO.LOOK_RAD_PER_PX * (ph.fov / 84);
+      ph.yaw -= e.movementX * k;
+      ph.pitch = clamp(ph.pitch - e.movementY * k, -1.5, 1.5);
+    });
+    const endDrag = (e: PointerEvent): void => {
+      ph.dragging = false;
+      overlay.classList.remove('dragging');
+      if (overlay.hasPointerCapture(e.pointerId)) overlay.releasePointerCapture(e.pointerId);
+    };
+    overlay.addEventListener('pointerup', endDrag);
+    overlay.addEventListener('pointercancel', endDrag);
+    overlay.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.state !== 'PHOTO') return;
+        e.preventDefault();
+        ph.fov = clamp(ph.fov + Math.sign(e.deltaY) * 2.5, PHOTO.FOV_MIN, PHOTO.FOV_MAX);
+        this.updatePhotoStatus();
+      },
+      { passive: false },
+    );
   }
 
   private refreshPauseInfo(): void {
@@ -1183,6 +1453,8 @@ class App {
 
   private returnToTitle(): void {
     this.camSnapped = true;
+    // 12B-3: the indoor drying ramp never leaves the title screen without its rain-drop lens.
+    this.renderer.postFx.rainDrops = 0.6;
     this.hud.hideResult();
     this.hud.closeSkillModal();
     this.hud.eliminated(null);
@@ -1415,6 +1687,7 @@ class App {
   private tick(realDt: number): void {
     const playing = this.state === 'PLAYING';
     const cam = this.renderer.camera;
+    this.wallTime += realDt;
 
     // --- Real-time input: look, discrete actions, bullet time ---
     _lookDelta.yaw = 0;
@@ -1502,6 +1775,10 @@ class App {
       fx.overdrive = 0;
       fx.zoom = 0;
       this.enemies.zoomScan.value = 0;
+    } else if (this.state === 'PHOTO') {
+      // 12B-4 Photo Mode: free camera only — simTime frozen (simDt = 0), no player camera, no HUD update.
+      this.updatePhotoCamera(realDt, cam);
+      fx.speedLines = 0;
     } else {
       const frozen = this.state !== 'PLAYING';
       // 10A-1.4: late-frame pre-render mouse sync so pointer deltas arriving during fixed physics/AI
@@ -1523,7 +1800,14 @@ class App {
       }
       cam.updateMatrixWorld();
       this.viewModel.syncEnvironment(this.player.cameraEuler);
+      // 12B-3 / 12B-4 indoor query (interior AABBs, zero allocations): weapon drying, room acoustics, lens drops.
+      if (!frozen) {
+        this.updateIndoor(cam.position);
+        this.audio.setIndoorAcoustics(this.indoor ? 1 : 0, this.indoorOpenness);
+      }
+      this.equipment.vmFrame.indoor = this.indoor;
       this.equipment.frameUpdate(frozen ? 0 : realDt, cam, _lookDelta.yaw, _lookDelta.pitch);
+      fx.rainDrops = 0.6 * this.viewModel.wetAmount;
       this.updateInteract(frozen);
       this.enemies.frameUpdate(realDt, simDt, alpha);
       this.camVel.copy(this.player.velocity);
@@ -1581,9 +1865,14 @@ class App {
       // 8A-5 adaptive BGM: ducked tension pulse while the district is UNAWARE / ALERT.
       const hi = this.enemies.highestAlert;
       this.audio.setStealth(!this.enemies.isCleared && (hi === 'UNAWARE' || hi === 'ALERT'));
-    }
+      // 12B-4 distant PA broadcasts only during calm / stealth exploration outside the boss district.
+      const calm = this.enemies.isCleared || hi === 'UNAWARE' || hi === 'ALERT';
+      this.audio.updatePA(realDt, calm && !this.layout.sector.bossSummons);
+    } else this.audio.updatePA(realDt, false);
 
     // --- World & effects ---
+    // 12B-2: real seconds drive the triggered sky lightning (fires in Photo Mode while simTime is frozen).
+    this.city.setRealTime(this.wallTime);
     this.city.update(this.clock.simTime, cam.position);
     this.updateAmbientFx(playing, simDt, cam.position);
     this.effects.update(simDt, realDt, cam.position, this.camVel, this.clock.realTime, this.renderer.viewportHeight);

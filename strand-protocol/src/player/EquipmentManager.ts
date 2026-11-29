@@ -79,6 +79,21 @@ export interface GrappleCombatHooks {
 }
 
 const ROPE_SEGMENTS = 16;
+
+/** 12B-3: damped cable whip duration after the anchor latches (s, hook time — see `whipT`). */
+export const GRAPPLE_WHIP_S = 0.25;
+/** 12B-3: anchor latch shock ring (gold, matches the hook latch sparks): colour, intensity, r0 -> r1 (m), life (s). */
+export const GRAPPLE_LATCH_RING = { color: 0xffd27a, intensity: 3.2, r0: 0.08, r1: 0.65, duration: 0.22 } as const;
+
+/**
+ * 12B-3: transverse whip displacement (m) of the strand at rope parameter `u` (0 winch .. 1 anchor) while the
+ * whip timer `whipT` (GRAPPLE_WHIP_S -> 0) runs: a damped sine, zero at both ends, 0 once the timer is out.
+ */
+export function grappleWhipOffset(whipT: number, u: number): number {
+  if (!(whipT > 0)) return 0;
+  const e = GRAPPLE_WHIP_S - whipT;
+  return 0.14 * Math.exp(-e * 14.0) * Math.sin(e * 52.0) * Math.sin(Math.PI * u);
+}
 const GRAPPLE_IGNORE: ReadonlySet<ColliderKind> = new Set<ColliderKind>(['GROUND', 'WATER', 'BARRIER']);
 
 const _eye = new THREE.Vector3();
@@ -93,6 +108,10 @@ const _ctrl = new THREE.Vector3();
 const _p0 = new THREE.Vector3();
 const _p1 = new THREE.Vector3();
 const _mid = new THREE.Vector3();
+const _ropeDir = new THREE.Vector3();
+const _whipN = new THREE.Vector3();
+const _ringN = new THREE.Vector3();
+const X_AXIS_FALLBACK = new THREE.Vector3(1, 0, 0);
 const _q = new THREE.Quaternion();
 const _s = new THREE.Vector3();
 const _m4 = new THREE.Matrix4();
@@ -174,6 +193,12 @@ export class EquipmentManager {
   private readonly hookMesh: THREE.Mesh;
   private lookYaw = 0;
   private lookPitch = 0;
+  /**
+   * 12B-3: cable whip timer (s): GRAPPLE_WHIP_S on latch -> 0. Counts down in hook time (the same bullet-time
+   * floored step as the hook flight), so it freezes with pause / hitstop and plays as a readable slow-mo snap
+   * in bullet time. Public for verification; only EquipmentManager writes it.
+   */
+  whipT = 0;
   readonly vmFrame: ViewModelFrame = {
     slot: 'PISTOL',
     phase: 'IDLE',
@@ -194,6 +219,7 @@ export class EquipmentManager {
     sinceShot: 10,
     zoom: 0,
     zoomGun: 'PISTOL',
+    indoor: false,
   };
   private readonly stepCtx: PlayerStepContext = { grappleEquipped: false, reelHeld: false };
 
@@ -241,6 +267,7 @@ export class EquipmentManager {
     this.ammo.SNIPER = GUNS.SNIPER.magazine;
     this.hookInFlight = false;
     this.hookRetracting = false;
+    this.whipT = 0;
     this.grappleReadyAt = 0;
     this.lastShotAt = -1e9;
     this.hookMesh.visible = false;
@@ -684,6 +711,7 @@ export class EquipmentManager {
   }
 
   private updateHook(dt: number): void {
+    if (this.whipT > 0) this.whipT = Math.max(0, this.whipT - dt);
     if (this.hookRetracting) {
       this.retractT += dt / 0.15;
       if (this.retractT >= 1) {
@@ -700,6 +728,13 @@ export class EquipmentManager {
     this.hookInFlight = false;
     if (this.hookWillHit && this.player.isAlive) {
       this.effects.burst(this.hookTarget, _dir.subVectors(this.hookStart, this.hookTarget).normalize(), BURST.HOOK);
+      // 12B-3: crisp gold latch shock ring facing back up the strand (toward the player) + 0.25 s cable whip.
+      _ringN.subVectors(this.hookStart, this.hookTarget);
+      if (_ringN.lengthSq() > 1e-8) _ringN.normalize();
+      else _ringN.set(0, 1, 0);
+      const R = GRAPPLE_LATCH_RING;
+      this.effects.spawnRing(this.hookTarget, _ringN, R.color, R.intensity, R.r0, R.r1, R.duration);
+      this.whipT = GRAPPLE_WHIP_S;
       this.player.attachRope(this.hookTarget);
       if (this.hookEnemy && this.combat) this.combat.onGrappleTarget(this.hookEnemy, this.hookTarget);
       this.freeNextDetach = this.hookEnemy !== null && this.modifiers.enemyHookResetsCooldown;
@@ -828,9 +863,24 @@ export class EquipmentManager {
     const sag = Math.min(6, Math.sqrt(slack * Math.max(dist, 1)) * 0.5);
     _ctrl.lerpVectors(a, b, 0.5);
     _ctrl.y -= sag * 2;
+    // 12B-3: damped whip just after latching — interior points swing sideways along a stable perpendicular
+    // (rope x world up; rope x world X when the strand is near-vertical). Ends stay pinned (sin(pi u) = 0).
+    const whip = this.whipT > 0 && this.player.ropeAttached && dist > 1e-4;
+    if (whip) {
+      _ropeDir.subVectors(b, a).divideScalar(dist);
+      _whipN.crossVectors(_ropeDir, Y_AXIS);
+      if (_whipN.lengthSq() < 0.0016) _whipN.crossVectors(_ropeDir, X_AXIS_FALLBACK);
+      _whipN.normalize();
+    }
     for (let i = 0; i < ROPE_SEGMENTS; i++) {
-      bezier(a, _ctrl, b, i / ROPE_SEGMENTS, _a);
-      bezier(a, _ctrl, b, (i + 1) / ROPE_SEGMENTS, _b);
+      const u0 = i / ROPE_SEGMENTS;
+      const u1 = (i + 1) / ROPE_SEGMENTS;
+      bezier(a, _ctrl, b, u0, _a);
+      bezier(a, _ctrl, b, u1, _b);
+      if (whip) {
+        _a.addScaledVector(_whipN, grappleWhipOffset(this.whipT, u0));
+        _b.addScaledVector(_whipN, grappleWhipOffset(this.whipT, u1));
+      }
       _mid.addVectors(_a, _b).multiplyScalar(0.5);
       _dir.subVectors(_b, _a);
       const len = _dir.length();

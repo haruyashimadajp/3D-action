@@ -856,6 +856,11 @@ export class HudManager {
       s.sharpen = v === '1';
       onChange('sharpen');
     });
+    // 12B-2 micro hit-stop toggle (GameClock.hitstop; mouse look stays real-time either way).
+    seg('set-hitstop', s.microHitstop ? '1' : '0', (v) => {
+      s.microHitstop = v === '1';
+      onChange('microHitstop');
+    });
     seg('set-perf', s.showPerf ? '1' : '0', (v) => {
       s.showPerf = v === '1';
       onChange('showPerf');
