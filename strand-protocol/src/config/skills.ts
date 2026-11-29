@@ -555,6 +555,8 @@ export interface SaveSettings {
   sharpen: boolean;
   /** 12B-2 micro hit-stop on hits / kills / boss kill (default true). Mouse look is never time-scaled. */
   microHitstop: boolean;
+  /** 12C: contextual visor pods slide out after a quiet hold (false = legacy always-on HUD). */
+  hudAutoHide: boolean;
 }
 
 export interface SaveData {
@@ -597,6 +599,7 @@ export function defaultSave(): SaveData {
       filter: 'CYBER_NOIR',
       sharpen: true,
       microHitstop: true,
+      hudAutoHide: true,
     },
   };
 }
@@ -653,6 +656,7 @@ export function sanitizeSave(raw: unknown): SaveData {
       sharpen: typeof st.sharpen === 'boolean' ? st.sharpen : d.settings.sharpen,
       // 12B-2: older saves predate the toggle — anything but an explicit boolean falls back to ON.
       microHitstop: typeof st.microHitstop === 'boolean' ? st.microHitstop : d.settings.microHitstop,
+      hudAutoHide: typeof st.hudAutoHide === 'boolean' ? st.hudAutoHide : d.settings.hudAutoHide,
     },
   };
 }

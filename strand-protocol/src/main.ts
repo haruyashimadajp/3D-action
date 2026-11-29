@@ -732,6 +732,9 @@ class App {
       playerY: 0,
       playerZ: 0,
       playerYaw: 0,
+      playing: false,
+      alive: true,
+      autoHide: true,
     };
 
     this.startSector = clamp(parseInt(params.get('sector') ?? '1', 10) || 1, 1, SECTORS.length);
@@ -1244,6 +1247,8 @@ class App {
     this.wallStepTimer = 0;
     this.hud.eliminated(null);
     this.hud.resetRadar();
+    // 12C-3: every (re)spawn — deploy, death retry, sector transition, endless loop — reboots the visor pods.
+    this.hud.visorBoot();
     this.renderer.postFx.glitch = 0;
     this.renderer.postFx.fade = 0;
     this.renderer.postFx.critical = 0;
@@ -2016,6 +2021,10 @@ class App {
     f.playerY = p.position.y;
     f.playerZ = p.position.z;
     f.playerYaw = p.yaw;
+    // 12C-3 visor presence: timers advance only in PLAYING; dead → contextual pods out; OFF → legacy always-on.
+    f.playing = this.state === 'PLAYING';
+    f.alive = p.isAlive;
+    f.autoHide = this.store.data.settings.hudAutoHide;
     // 10B-2: updateHud() also runs while PAUSED / SKILL / RESULT / TRANSITION; the radar only steps (and pings) in PLAYING.
     if (this.state === 'PLAYING') {
       const radarCount = this.enemies.radarTargets(_radarTargets);

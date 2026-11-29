@@ -31,9 +31,11 @@
  *    ADRENALINE)
  *  - 8A-5: awareness arcs (r = 78 px) toward enemies filling their alert gauge / engaging, and a district status
  *    badge (STEALTH · ALERT · DETECTED · COMBAT) beside the sector read-out
- *  - Phase 5B: dynamic reticle (recoil opens it, zoom tightens it), helmet-visor perspective on
- *    the side panels + faint edge scales, title SETTINGS / PROTOCOL as right-side drawers
- * DOM is written only when values change (no per-frame layout churn).
+ *  - Phase 5B: dynamic reticle (recoil opens it, zoom tightens it), title SETTINGS / PROTOCOL as right-side drawers
+ *  - Phase 12C helmet visor ("VISOR//OS"): the peripheral read-outs sit in four corner pods tilted onto a curved
+ *    glass plane; VITALS / MOTION / ARMS / FLOW slide in on a value change and slide back out after a quiet hold
+ *    (VisorPresence), a top-centre heading tape, a static rim SVG, layout-free scaleX bars
+ * DOM is written only when values change (no per-frame layout churn, no forced synchronous layout reads).
  */
 import { BULLET_TIME, FLOW_RANKS, INPUT, JUICE, PLAYER, RADAR, SAVE_KEY, TELEGRAPH, clamp } from '../config/constants';
 import type { AlertState } from '../config/enemies';
@@ -55,6 +57,18 @@ import {
 import { GUNS, type SlotId, isGun } from '../config/weapons';
 import type { GearState } from '../player/EquipmentManager';
 import type { HitMarkerKind, RadarEnemySample } from '../entities/EnemyManager';
+import {
+  HEADING_TX,
+  VISOR_BOOT_ANIM_S,
+  VISOR_POD_ARMS,
+  VISOR_POD_COUNT,
+  VISOR_POD_FLOW,
+  VISOR_POD_MOTION,
+  VISOR_POD_VITALS,
+  VisorPresence,
+  headingFromYaw,
+  headingIndex,
+} from './VisorPresence';
 
 export interface HudFrame {
   slot: SlotId;
@@ -132,6 +146,12 @@ export interface HudFrame {
   playerY: number;
   playerZ: number;
   playerYaw: number;
+  /** 12C: true only in state PLAYING (presence timers advance). */
+  playing: boolean;
+  /** 12C: player.isAlive. */
+  alive: boolean;
+  /** 12C: settings.hudAutoHide. */
+  autoHide: boolean;
 }
 
 export const HUD_MAX_AWARE = 4;
@@ -144,6 +164,48 @@ export const HUD_MAX_RADAR = 24;
 /** BT arc "refused" blink (ms) and armour alert (ms), 5A-1 / 5A-5. */
 const BT_DENIED_S = 0.35;
 const ALERT_S = 1.2;
+
+// 12C-4 layout-free bars: 'scaleX(0.000)' … 'scaleX(1.000)' in 0.005 steps, built once at module load.
+const SCALE_X_STR: readonly string[] = Array.from({ length: 201 }, (_, i) => `scaleX(${(i / 200).toFixed(3)})`);
+/** Bar fraction → SCALE_X_STR index (the clamp is mandatory: out of range would index `undefined`). */
+function scaleIndex(frac: number): number {
+  return Math.round(clamp(frac, 0, 1) * 200);
+}
+/** 12C-0.3 FLOW rank classes, built once: plain / with the a or b one-shot pop (twin keyframes restart it). */
+const RANK_CLS: readonly string[] = FLOW_RANKS.map((_, i) => `r${i}`);
+const RANK_CLS_A: readonly string[] = FLOW_RANKS.map((_, i) => `r${i} pop-a`);
+const RANK_CLS_B: readonly string[] = FLOW_RANKS.map((_, i) => `r${i} pop-b`);
+/** 12C-3 `changed()` keys for each pod's `.out` toggle (constant literals, indexed by pod id). */
+const VZ_OUT_KEYS: readonly string[] = ['vzo0', 'vzo1', 'vzo2', 'vzo3'];
+/** 12C-5 heading tape: strip covers −90° … 450° at 4 px/deg (ticks every 15°, cardinal labels every 45°). */
+const TAPE_MIN_DEG = -90;
+const TAPE_MAX_DEG = 450;
+const TAPE_PX_PER_DEG = 4;
+const TAPE_CARDINALS: Readonly<Record<number, string>> = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
+
+/** 12C-5: static tick markup for `#vz-tape` (built once in the HudManager constructor). Exported for tests. */
+export function buildHeadingTapeHtml(): string {
+  let html = '';
+  for (let d = TAPE_MIN_DEG; d <= TAPE_MAX_DEG; d += 15) {
+    const x = (d - TAPE_MIN_DEG) * TAPE_PX_PER_DEG;
+    const n = ((d % 360) + 360) % 360;
+    html +=
+      n % 45 === 0
+        ? `<i class="vz-tick maj" style="left:${x}px"><b>${TAPE_CARDINALS[n]}</b></i>`
+        : `<i class="vz-tick" style="left:${x}px"><b class="n">${String(n).padStart(3, '0')}</b></i>`;
+  }
+  return html;
+}
+
+/**
+ * 12C-0.3: restarts a one-shot CSS animation without a forced layout read — `a` and `b` select rules with twin
+ * `@keyframes` (identical frames, different names), so swapping them always restarts. Returns the new flag.
+ */
+function restartOneShot(e: HTMLElement, a: string, b: string, useB: boolean): boolean {
+  e.classList.remove(useB ? a : b);
+  e.classList.add(useB ? b : a);
+  return !useB;
+}
 
 // =============================================================================================
 // 10A-6: Tactical Pulse-Scan Mini-Radar (pure math & state machine, Option C — no 3D wallhack)
@@ -529,6 +591,36 @@ export class HudManager {
   private readonly last = new Map<string, string | number | boolean>();
   private readonly perfEl = el('perf-overlay');
   private perfVisible = false;
+  // 12C helmet visor
+  /** Contextual pod presence (VITALS / MOTION / ARMS / FLOW); main.ts / tests may wake pods directly. */
+  readonly visor = new VisorPresence();
+  /** Slide panel per pod id (VISOR_POD_*), plus the always-on radar slide (boot flicker only). */
+  private readonly vzSlides: HTMLElement[] = [el('vz-vitals'), el('vz-motion'), el('vz-arms'), el('vz-flow')];
+  private readonly vzRadar = el('vz-radar');
+  private readonly vzTape = el('vz-tape');
+  /** Accumulated real time since visorBoot() (−1 = no boot class on). */
+  private vzBootT = -1;
+  private vzBootB = false;
+  private vzHitB = false;
+  private rankPopB = false;
+  private freshB = false;
+  private bannerB = false;
+  private elimB = false;
+  private evadeB = false;
+  private eventB = false;
+  /** Previous-frame quantized trigger values (NaN / '' = unknown → first frame never fires a hit flash). */
+  private vzHp = NaN;
+  private vzCrit = false;
+  private vzRegen = false;
+  private vzRope = false;
+  private vzAmmo = -1;
+  private vzMag = -1;
+  private vzSlot = '';
+  private vzPending = '';
+  private vzGcd = false;
+  private vzReloading = false;
+  private vzSwitching = false;
+  private vzPts = 0;
 
   constructor() {
     this.reticles = {
@@ -550,6 +642,8 @@ export class HudManager {
     this.flowLines = Array.from(el('flow-log').children) as HTMLElement[];
     this.tracks = Array.from(el('trk-layer').children) as HTMLElement[];
     this.trackLabels = this.tracks.map((t) => t.querySelector('span') as HTMLElement);
+    // 12C-5 heading tape ticks (static; only #vz-tape's transform changes per frame).
+    this.vzTape.innerHTML = buildHeadingTapeHtml();
 
     // Skill modal: number keys 1 / 2 / 3 (ignored during the 450 ms lock).
     window.addEventListener('keydown', (e) => {
@@ -582,18 +676,23 @@ export class HudManager {
     if (this.changed('frk', rankIndex)) {
       const prev = this.last.get('frkPrev');
       this.flowRankEl.textContent = FLOW_RANKS[rankIndex].id;
-      this.flowRankEl.className = `r${rankIndex}`;
       if (typeof prev === 'number' && rankIndex > prev) {
-        void this.flowRankEl.offsetWidth;
-        this.flowRankEl.classList.add('pop');
-      }
+        // 12C-0.3: alternate pop-a / pop-b (twin keyframes) instead of a forced reflow read.
+        this.flowRankEl.className = this.rankPopB ? RANK_CLS_B[rankIndex] : RANK_CLS_A[rankIndex];
+        this.rankPopB = !this.rankPopB;
+      } else this.flowRankEl.className = RANK_CLS[rankIndex];
+      if (typeof prev === 'number') this.visor.wake(VISOR_POD_FLOW);
       this.last.set('frkPrev', rankIndex);
       this.root.classList.toggle('flow-c', rankIndex >= 1);
     }
-    const pq = Math.round(clamp(progress, 0, 1) * 200) / 2;
-    if (this.changed('fpg', pq)) this.flowFill.style.width = `${pq}%`;
-    const dq = Math.round(clamp(delay, 0, 1) * 100);
-    if (this.changed('fdl', dq)) this.flowDelay.style.width = `${dq}%`;
+    // 12C-3: FLOW wakes when the floored points rise (decay never wakes it).
+    const fp = Math.floor(points);
+    if (fp > this.vzPts) this.visor.wake(VISOR_POD_FLOW);
+    this.vzPts = fp;
+    const pi = scaleIndex(progress);
+    if (this.changed('fpg', pi)) this.flowFill.style.transform = SCALE_X_STR[pi];
+    const di = scaleIndex(delay);
+    if (this.changed('fdl', di)) this.flowDelay.style.transform = SCALE_X_STR[di];
     const pts = Math.round(points);
     const sc = Math.round(score);
     if (this.changed('fpt', pts) || this.changed('fsc', sc)) this.flowPts.textContent = `FLOW ${pts} · SCORE ${sc}`;
@@ -607,13 +706,16 @@ export class HudManager {
     }
     this.logText[0] = points > 0 ? `${label} +${Math.round(points)}` : label;
     this.logKind[0] = kind;
+    // 12C-0.3: the newest line alternates fresh / fresh2 (twin keyframes) so its pop restarts without a reflow.
+    const fresh = this.freshB ? ' fresh2' : ' fresh';
+    this.freshB = !this.freshB;
     for (let i = 0; i < this.flowLines.length; i++) {
       const line = this.flowLines[i];
       line.textContent = this.logText[i];
-      line.className = `${this.logKind[i]}${i === 0 ? ' fresh' : ''}`;
+      line.className = i === 0 ? this.logKind[i] + fresh : this.logKind[i];
       line.style.opacity = String(1 - i * 0.28);
     }
-    void this.flowLines[0].offsetWidth;
+    this.visor.wake(VISOR_POD_FLOW);
   }
 
   clearFlowLog(): void {
@@ -628,9 +730,7 @@ export class HudManager {
     el('banner-s').textContent = title;
     el('banner-sub').textContent = sub;
     el('banner-loop').textContent = loopText;
-    this.bannerEl.classList.remove('on');
-    void this.bannerEl.offsetWidth;
-    this.bannerEl.classList.add('on');
+    this.bannerB = restartOneShot(this.bannerEl, 'on', 'on2', this.bannerB);
   }
 
   setDim(on: boolean): void {
@@ -861,6 +961,11 @@ export class HudManager {
       s.microHitstop = v === '1';
       onChange('microHitstop');
     });
+    // 12C-3 contextual visor pods (OFF = legacy always-on HUD).
+    seg('set-hudhide', s.hudAutoHide ? '1' : '0', (v) => {
+      s.hudAutoHide = v === '1';
+      onChange('hudAutoHide');
+    });
     seg('set-perf', s.showPerf ? '1' : '0', (v) => {
       s.showPerf = v === '1';
       onChange('showPerf');
@@ -964,21 +1069,17 @@ export class HudManager {
   /** 5A-5: "ELIMINATED // <cause>" over the death glitch; null hides it. */
   eliminated(cause: string | null): void {
     if (cause === null) {
-      this.elimEl.classList.remove('on');
+      this.elimEl.classList.remove('on', 'on2');
       return;
     }
     this.elimEl.innerHTML = `ELIMINATED <small>// ${cause}</small>`;
-    this.elimEl.classList.remove('on');
-    void this.elimEl.offsetWidth;
-    this.elimEl.classList.add('on');
+    this.elimB = restartOneShot(this.elimEl, 'on', 'on2', this.elimB);
   }
 
   /** GRAZE pop-up "EVADE +90" (restarts the animation). */
   evade(points: number): void {
     this.evadeEl.textContent = `EVADE +${points}`;
-    this.evadeEl.classList.remove('on');
-    void this.evadeEl.offsetWidth;
-    this.evadeEl.classList.add('on');
+    this.evadeB = restartOneShot(this.evadeEl, 'on', 'on2', this.evadeB);
   }
 
   /**
@@ -1000,9 +1101,7 @@ export class HudManager {
   /** 11A-2: short-lived centre event callout (e.g. "BREACH STUN", 1.1 s pop; restarts on repeat). */
   flashEvent(text: string): void {
     this.eventEl.textContent = text;
-    this.eventEl.classList.remove('on');
-    void this.eventEl.offsetWidth;
-    this.eventEl.classList.add('on');
+    this.eventB = restartOneShot(this.eventEl, 'on', 'on2', this.eventB);
   }
 
   /** Red arc toward where a hit came from (deg, clockwise from screen-up). */
@@ -1034,6 +1133,101 @@ export class HudManager {
     this.radarCtx?.clearRect(0, 0, RADAR.SIZE_PX, RADAR.SIZE_PX);
   }
 
+  /**
+   * 12C-3: spawn / respawn / sector start — every contextual pod is held in for VISOR_BOOT_S and all five slides
+   * play the staggered boot flicker (boot-a, or boot-b while a boot class is still on so the keyframes restart).
+   * update() removes the class after VISOR_BOOT_ANIM_S of accumulated real time (no timers, no listeners).
+   */
+  visorBoot(): void {
+    this.visor.wakeAll();
+    const useB = this.vzBootT >= 0 && !this.vzBootB;
+    const add = useB ? 'boot-b' : 'boot-a';
+    const rem = useB ? 'boot-a' : 'boot-b';
+    for (let i = 0; i < VISOR_POD_COUNT; i++) {
+      this.vzSlides[i].classList.remove(rem);
+      this.vzSlides[i].classList.add(add);
+    }
+    this.vzRadar.classList.remove(rem);
+    this.vzRadar.classList.add(add);
+    this.vzBootB = useB;
+    this.vzBootT = 0;
+  }
+
+  /** 12C-3: contextual pod triggers (quantized → float noise never wakes), pins, presence step, `.out` toggles. */
+  private updateVisor(f: HudFrame): void {
+    const v = this.visor;
+    // VITALS: wake on ceil(hp) / critical / regenerating changes; hit flash on every decrease; pin while hurt.
+    const hpC = Math.ceil(f.hp);
+    if (hpC !== this.vzHp) {
+      if (hpC < this.vzHp) {
+        this.vzHitB = restartOneShot(this.vzSlides[VISOR_POD_VITALS], 'hit-a', 'hit-b', this.vzHitB);
+      }
+      this.vzHp = hpC;
+      v.wake(VISOR_POD_VITALS);
+    }
+    const crit = f.hp <= PLAYER.CRITICAL_HP;
+    if (crit !== this.vzCrit || f.regenerating !== this.vzRegen) {
+      this.vzCrit = crit;
+      this.vzRegen = f.regenerating;
+      v.wake(VISOR_POD_VITALS);
+    }
+    let pin = f.hp < f.maxHp ? 1 << VISOR_POD_VITALS : 0;
+    // MOTION: wake when the rope attaches / detaches; pin while fast or swinging.
+    if (f.ropeAttached !== this.vzRope) {
+      this.vzRope = f.ropeAttached;
+      v.wake(VISOR_POD_MOTION);
+    }
+    if (f.speed >= 12 || f.ropeAttached) pin |= 1 << VISOR_POD_MOTION;
+    // ARMS: wake on ammo / magazine / slot / pending / cooldown changes and when a reload or switch starts.
+    const gcd = f.grappleCooldown > 0;
+    const pending = f.pendingSlot ?? '';
+    const reloading = f.reloadProgress >= 0;
+    const switching = f.switchProgress >= 0;
+    if (
+      f.ammo !== this.vzAmmo ||
+      f.magazine !== this.vzMag ||
+      f.slot !== this.vzSlot ||
+      pending !== this.vzPending ||
+      gcd !== this.vzGcd ||
+      (reloading && !this.vzReloading) ||
+      (switching && !this.vzSwitching)
+    ) {
+      v.wake(VISOR_POD_ARMS);
+    }
+    this.vzAmmo = f.ammo;
+    this.vzMag = f.magazine;
+    this.vzSlot = f.slot;
+    this.vzPending = pending;
+    this.vzGcd = gcd;
+    this.vzReloading = reloading;
+    this.vzSwitching = switching;
+    const gun = isGun(f.slot);
+    const low = gun && f.ammo <= Math.max(1, Math.floor(f.magazine * 0.25));
+    if (switching || reloading || f.zoom > 0.05 || low || (f.slot === 'GRAPPLE' && gcd)) pin |= 1 << VISOR_POD_ARMS;
+    // FLOW: woken by flowLog() / rank changes / rising points (updateFlow); never pinned.
+    v.step(f.realDt, pin, f.playing, f.alive, f.autoHide);
+    for (let i = 0; i < VISOR_POD_COUNT; i++) {
+      const shown = v.isShown(i);
+      if (this.changed(VZ_OUT_KEYS[i], shown)) {
+        this.vzSlides[i].classList.toggle('out', !shown);
+        // A forwards-filled boot flicker would hold opacity 1 on a slide leaving early (e.g. death < 0.56 s).
+        if (!shown) this.vzSlides[i].classList.remove('boot-a', 'boot-b');
+      }
+    }
+    // Boot flicker class removal after the longest staggered flicker.
+    if (this.vzBootT >= 0) {
+      this.vzBootT += f.realDt;
+      if (this.vzBootT >= VISOR_BOOT_ANIM_S) {
+        this.vzBootT = -1;
+        for (let i = 0; i < VISOR_POD_COUNT; i++) this.vzSlides[i].classList.remove('boot-a', 'boot-b');
+        this.vzRadar.classList.remove('boot-a', 'boot-b');
+      }
+    }
+    // 12C-5 heading tape (0.5° steps, pre-built translate3d strings).
+    const k = headingIndex(headingFromYaw(f.playerYaw));
+    if (this.changed('hdg', k)) this.vzTape.style.transform = HEADING_TX[k];
+  }
+
   private changed(key: string, v: string | number | boolean): boolean {
     if (this.last.get(key) === v) return false;
     this.last.set(key, v);
@@ -1042,6 +1236,7 @@ export class HudManager {
 
   update(f: HudFrame): void {
     if (this.changed('calm', f.calm)) this.root.classList.toggle('calm', f.calm);
+    this.updateVisor(f);
     this.updateCombat(f);
     // --- Crosshair ---
     if (this.changed('dot', f.centerDot)) this.dot.style.display = f.centerDot ? 'block' : 'none';
@@ -1140,18 +1335,17 @@ export class HudManager {
     }
 
     // --- HP + regen countdown ---
-    const hpQ = Math.round((f.hp / f.maxHp) * 1000) / 10;
-    if (this.changed('hp', hpQ)) {
-      this.hpFill.style.width = `${hpQ}%`;
-      this.hpNum.textContent = String(Math.ceil(f.hp));
-    }
+    const hpI = scaleIndex(f.hp / f.maxHp);
+    if (this.changed('hp', hpI)) this.hpFill.style.transform = SCALE_X_STR[hpI];
+    const hpN = Math.ceil(f.hp);
+    if (this.changed('hpn', hpN)) this.hpNum.textContent = String(hpN);
     const crit = f.hp <= PLAYER.CRITICAL_HP;
     if (this.changed('crit', crit)) this.hpBar.classList.toggle('critical', crit);
     if (this.changed('regen', f.regenerating)) this.hpBar.classList.toggle('regen', f.regenerating);
     const waiting = f.hp < f.maxHp && !f.regenerating;
     if (this.changed('wait', waiting)) this.hpRegen.style.visibility = waiting ? 'visible' : 'hidden';
-    const rc = Math.round(f.regenCountdown * 200) / 2;
-    if (this.changed('rc', rc)) this.hpRegenFill.style.width = `${rc}%`;
+    const rc = scaleIndex(f.regenCountdown);
+    if (this.changed('rc', rc)) this.hpRegenFill.style.transform = SCALE_X_STR[rc];
     const flash = f.sinceShot < 0.18;
     if (this.changed('fl', flash)) this.hpRegen.classList.toggle('reset', flash);
 
@@ -1257,8 +1451,8 @@ export class HudManager {
     // Boss bar.
     if (this.changed('boss', f.bossVisible)) this.bossEl.classList.toggle('on', f.bossVisible);
     if (f.bossVisible) {
-      const hpQ = Math.round((f.bossHp / Math.max(1, f.bossMaxHp)) * 1000) / 10;
-      if (this.changed('bhp', hpQ)) this.bossFill.style.width = `${hpQ}%`;
+      const bi = scaleIndex(f.bossHp / Math.max(1, f.bossMaxHp));
+      if (this.changed('bhp', bi)) this.bossFill.style.transform = SCALE_X_STR[bi];
       if (this.changed('bp', f.bossPhase)) this.bossName.classList.toggle('p2', f.bossPhase === 2);
       const wl = Math.round(clamp(f.bossWingL, 0, 1) * 100);
       const wr = Math.round(clamp(f.bossWingR, 0, 1) * 100);
@@ -1291,7 +1485,7 @@ export class HudManager {
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(5, 7, 14, 0.72)';
+    ctx.fillStyle = 'rgba(4, 18, 30, 0.62)'; // 12C-1 visor glass tint
     ctx.fill();
 
     // 2. Rotating compass crosshair ticks (-player.yaw)

@@ -279,10 +279,22 @@
       #photo-capture { margin-left: 8px; }
 
       /* ---------------- HUD ---------------- */
-      #hud { position: fixed; inset: 0; pointer-events: none; z-index: 20; display: none; font-family: var(--mono-font); }
+      /* 12C-1 VISOR//OS: light-cyan projection tokens; 12C-2 the whole HUD is the inside of a curved helmet visor. */
+      #hud {
+        position: fixed; inset: 0; pointer-events: none; z-index: 20; display: none; font-family: var(--mono-font);
+        perspective: 1000px; perspective-origin: 50% 50%; --vz-yaw: 24deg; --vz-pitch: 8deg; --vz-s: 1;
+        --vz-core: #7ff4ff;
+        --vz-hi: #e6feff;
+        --vz-dim: rgba(127, 244, 255, 0.55);
+        --vz-faint: rgba(127, 244, 255, 0.16);
+        --vz-line: rgba(127, 244, 255, 0.50);
+        --vz-glass: linear-gradient(180deg, rgba(10, 40, 60, 0.38), rgba(4, 16, 28, 0.22));
+        --vz-scan: repeating-linear-gradient(0deg, rgba(127, 244, 255, 0.06) 0 1px, transparent 1px 3px);
+        --vz-glow: 0 0 8px rgba(0, 240, 255, 0.70);
+      }
       #hud.visible { display: block; }
       #xh { position: absolute; left: 50%; top: 50%; width: 200px; height: 200px; transform: translate(-50%, -50%); overflow: visible; }
-      #xh .ret { fill: none; stroke: rgba(240, 252, 255, 0.92); stroke-width: 1.6; filter: drop-shadow(0 0 1px #000); transition: transform 0.04s linear; }
+      #xh .ret { fill: none; stroke: #c9fbff; stroke-width: 1.6; filter: drop-shadow(0 0 1px #000); transition: transform 0.04s linear; }
       #xh .ret path, #xh .ret circle { vector-effect: non-scaling-stroke; }
       #xh .track { fill: none; stroke: rgba(160, 175, 190, 0.18); stroke-width: 3; }
       #xh .arc { fill: none; stroke-width: 3; stroke-linecap: butt; transition: stroke 0.12s; }
@@ -293,7 +305,7 @@
       #xh .arc.reload { stroke: #e8f6ff; }
       #xh-dot {
         position: absolute; left: 50%; top: 50%; width: 2px; height: 2px; margin: -2px 0 0 -2px;
-        background: #fff; border: 1px solid #000; box-sizing: content-box;
+        background: #e6feff; border: 1px solid #000; box-sizing: content-box;
       }
       #xh-range {
         position: absolute; left: calc(50% + 20px); top: calc(50% + 14px);
@@ -301,73 +313,175 @@
         color: rgba(56, 248, 255, 0.75); text-shadow: 0 0 4px rgba(0, 0, 0, 0.9);
         pointer-events: none; display: none; white-space: nowrap;
       }
+      /* 12C-2: the radar canvas lives in the always-on TL slide (#vz-radar); its own fade only serves the 10B-2 freeze. */
       #radar-canvas {
-        position: absolute; left: 24px; top: 24px; width: 136px; height: 136px;
-        border-radius: 50%; pointer-events: none;
+        position: relative; display: block; width: 136px; height: 136px;
+        border-radius: 50%; pointer-events: none; transition: opacity 0.12s linear;
       }
       #xh-anchor {
         position: absolute; left: 0; top: 0; width: 12px; height: 12px; display: none;
         border: 1px solid rgba(255, 184, 0, 0.75); box-shadow: 0 0 6px rgba(255, 184, 0, 0.45);
       }
       #xh-anchor.strong { width: 16px; height: 16px; border: 3px solid #ffd35a; box-shadow: 0 0 12px rgba(255, 184, 0, 0.95), inset 0 0 6px rgba(255, 184, 0, 0.7); }
-      #hp { position: absolute; left: 32px; bottom: 28px; width: 240px; }
-      /* 5B-5 helmet-visor depth: side panels tilt toward the centre; faint optical scales on both edges. */
-      #hp, #spd { transform: perspective(900px) rotateY(5deg); transform-origin: left center; }
-      #dock { transform: perspective(900px) rotateY(-5deg); transform-origin: right center; }
-      /* 7B-8 adaptive HUD: out of combat the peripheral read-outs settle to 55 % so the city takes the screen;
-         any shot / hit / lock / speed ≥ 18 m/s / ADS snaps them back to 100 % in 120 ms. */
-      #hp, #spd, #dock, #flow, #buffs, #sector-hud, #radar-canvas { transition: opacity 0.12s linear; }
-      #hud.calm #hp, #hud.calm #spd, #hud.calm #dock, #hud.calm #flow, #hud.calm #buffs, #hud.calm #sector-hud, #hud.calm #radar-canvas { opacity: 0.55; transition: opacity 0.9s ease-in-out; }
+      /* ---------------- 12C-2 VISOR//OS: four static corner pods on tilted glass ----------------
+         Origin on the outer screen corner: the inner edge recedes, the outer edges render taller. The pods never
+         move at runtime; only their .vz-slide children travel (along the tilted plane). */
+      .vz-pod { position: absolute; display: flex; flex-direction: column; gap: 8px; scale: var(--vz-s); }
+      .vz-pod.tl { left: 28px; top: 24px; transform-origin: 0 0; align-items: flex-start;
+        transform: rotateY(var(--vz-yaw)) rotateX(calc(-1 * var(--vz-pitch))); }
+      .vz-pod.tr { right: 28px; top: 24px; transform-origin: 100% 0; align-items: flex-end;
+        transform: rotateY(calc(-1 * var(--vz-yaw))) rotateX(calc(-1 * var(--vz-pitch))); }
+      .vz-pod.bl { left: 28px; bottom: 24px; transform-origin: 0 100%; align-items: flex-start;
+        transform: rotateY(var(--vz-yaw)) rotateX(var(--vz-pitch)); }
+      .vz-pod.br { right: 28px; bottom: 24px; transform-origin: 100% 100%; align-items: flex-end;
+        transform: rotateY(calc(-1 * var(--vz-yaw))) rotateX(var(--vz-pitch)); }
+      @media (max-width: 1500px) { #hud { --vz-s: 0.84; } }
+      @media (max-width: 1100px) { #hud { --vz-s: 0.72; --vz-yaw: 20deg; } }
+      /* 12C-2 glass slide: static chamfer clip + inner glow (never transitioned). 12C-3: compositor-only slide-in / out. */
+      .vz-slide {
+        position: relative; padding: 10px 14px; border: 1px solid var(--vz-line);
+        background: var(--vz-glass), var(--vz-scan);
+        clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+        box-shadow: inset 0 0 18px rgba(0, 240, 255, 0.16);
+        will-change: transform, opacity;
+        transform: translate3d(0, 0, 0); opacity: 1;
+        transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.25, 1), opacity 0.14s linear;
+      }
+      .vz-slide.vz-r { clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px)); }
+      .vz-slide.vz-l.out { transform: translate3d(calc(-100% - 64px), 0, 0); opacity: 0;
+        transition: transform 0.38s cubic-bezier(0.55, 0, 0.85, 0.35), opacity 0.30s linear 0.08s; }
+      .vz-slide.vz-r.out { transform: translate3d(calc(100% + 64px), 0, 0); opacity: 0;
+        transition: transform 0.38s cubic-bezier(0.55, 0, 0.85, 0.35), opacity 0.30s linear 0.08s; }
+      /* Chamfer diagonals (the clip-path cuts the 1 px border there) + 10 px L bracket on the square outer-bottom corner.
+         ::before covers the padding box (1 px inside the clip reference box), so the 7-8 px band traces the cut exactly. */
+      .vz-slide::before { content: ''; position: absolute; inset: 0; pointer-events: none; background-repeat: no-repeat; }
+      .vz-slide.vz-l::before, .vz-slide.vz-fixed::before {
+        background-image:
+          linear-gradient(135deg, transparent 7px, var(--vz-line) 7px 8px, transparent 8px),
+          linear-gradient(315deg, transparent 7px, var(--vz-line) 7px 8px, transparent 8px),
+          linear-gradient(var(--vz-core), var(--vz-core)),
+          linear-gradient(var(--vz-core), var(--vz-core));
+        background-size: 14px 14px, 14px 14px, 10px 2px, 2px 10px;
+        background-position: 0 0, 100% 100%, 0 100%, 0 100%;
+      }
+      .vz-slide.vz-r::before {
+        background-image:
+          linear-gradient(225deg, transparent 7px, var(--vz-line) 7px 8px, transparent 8px),
+          linear-gradient(45deg, transparent 7px, var(--vz-line) 7px 8px, transparent 8px),
+          linear-gradient(var(--vz-core), var(--vz-core)),
+          linear-gradient(var(--vz-core), var(--vz-core));
+        background-size: 14px 14px, 14px 14px, 10px 2px, 2px 10px;
+        background-position: 100% 0, 0 100%, 100% 100%, 100% 100%;
+      }
+      #vz-radar { padding: 10px; }
+      #vz-vitals { width: 270px; }
+      #vz-motion { white-space: nowrap; }
+      #vz-arms { min-width: 300px; }
+      #vz-flow { width: 250px; padding-top: 14px; padding-right: 20px; }
+      /* 12C-3 boot flicker (a/b twins restart it), staggered per slide. */
+      .vz-slide.boot-a { animation: vzbootA 0.36s steps(1, end) both; }
+      .vz-slide.boot-b { animation: vzbootB 0.36s steps(1, end) both; }
+      #vz-radar.boot-a, #vz-radar.boot-b, #vz-vitals.boot-a, #vz-vitals.boot-b { animation-delay: 0ms; }
+      #vz-motion.boot-a, #vz-motion.boot-b { animation-delay: 60ms; }
+      #vz-arms.boot-a, #vz-arms.boot-b { animation-delay: 120ms; }
+      #vz-flow.boot-a, #vz-flow.boot-b { animation-delay: 180ms; }
+      @keyframes vzbootA { 0% { opacity: 0; } 20% { opacity: 0.8; } 35% { opacity: 0.2; } 55% { opacity: 1; } 70% { opacity: 0.5; } 100% { opacity: 1; } }
+      @keyframes vzbootB { 0% { opacity: 0; } 20% { opacity: 0.8; } 35% { opacity: 0.2; } 55% { opacity: 1; } 70% { opacity: 0.5; } 100% { opacity: 1; } }
+      /* 12C-3 damage edge flash on the vitals glass (opacity-only, a/b twins). */
+      #vz-vitals::after {
+        content: ''; position: absolute; inset: 0; pointer-events: none;
+        border: 1px solid #ff1e42; box-shadow: inset 0 0 14px rgba(255, 30, 66, 0.55); opacity: 0;
+      }
+      #vz-vitals.hit-a::after { animation: vzhitA 0.18s linear; }
+      #vz-vitals.hit-b::after { animation: vzhitB 0.18s linear; }
+      @keyframes vzhitA { 0% { opacity: 1; } 100% { opacity: 0; } }
+      @keyframes vzhitB { 0% { opacity: 1; } 100% { opacity: 0; } }
+      /* 12C-5 heading tape (top centre, always on): static frame + caret, the strip is translated per 0.5 deg. */
+      #vz-heading {
+        position: absolute; left: 50%; top: 12px; width: 440px; height: 30px;
+        transform: translateX(-50%) rotateX(-10deg); transform-origin: 50% 0;
+      }
+      .vz-tape-window {
+        position: relative; overflow: hidden; width: 440px; height: 22px;
+        mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+        -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+      }
+      #vz-tape {
+        position: absolute; left: 0; top: 0; width: 2160px; height: 22px;
+        will-change: transform; transform: translate3d(-140px, 0, 0);
+      }
+      .vz-tick { position: absolute; bottom: 0; width: 1px; height: 6px; background: var(--vz-dim); }
+      .vz-tick.maj { height: 10px; background: var(--vz-core); }
+      .vz-tick b {
+        position: absolute; left: 0.5px; bottom: calc(100% + 1px); transform: translateX(-50%);
+        font-size: 9px; line-height: 1; font-weight: 700; letter-spacing: 0.06em; white-space: nowrap; color: var(--vz-core);
+      }
+      .vz-tick b.n { font-size: 8px; font-weight: 400; color: var(--vz-dim); }
+      .vz-caret {
+        position: absolute; left: 50%; top: 27px; width: 0; height: 0; margin-left: -6px;
+        border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--vz-hi);
+      }
+      .vz-tape-frame { position: absolute; left: 0; top: 0; width: 440px; height: 30px; overflow: visible; }
+      .vz-tape-frame path { fill: none; stroke: var(--vz-line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+      /* 12C-6 static visor rim (replaces the 5B-5 .visor scales): never toggled, never transformed. */
+      #vz-frame { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+      #vz-frame path { fill: none; stroke: var(--vz-faint); stroke-width: 1; vector-effect: non-scaling-stroke; }
+      #vz-frame .maj { stroke: var(--vz-dim); }
+      #vz-frame .sweep { opacity: 0.5; }
+      /* 7B-8 adaptive HUD: out of combat the always-on read-outs settle to 55 % so the city takes the screen;
+         any shot / hit / lock / speed ≥ 18 m/s / ADS snaps them back to 100 % in 120 ms.
+         12C-3: the contextual pods (vitals / motion / arms / flow) hide instead of dimming. */
+      #buffs, #sector-hud, #vz-pod-tl, #vz-heading { transition: opacity 0.12s linear; }
+      #hud.calm #buffs, #hud.calm #sector-hud, #hud.calm #vz-pod-tl, #hud.calm #vz-heading { opacity: 0.55; transition: opacity 0.9s ease-in-out; }
       /* 10B-2: outside PLAYING the radar is frozen (no sweep / redraw / ping) and dims behind the overlays. */
       #hud.radar-frozen #radar-canvas { opacity: 0.22; filter: grayscale(0.85); transition: opacity 0.12s linear; }
-      .visor { position: absolute; top: 32vh; height: 36vh; width: 8px; opacity: 0.14; pointer-events: none;
-        background: repeating-linear-gradient(to bottom, #00f0ff 0 1px, transparent 1px 10px); }
-      .visor::after { content: ''; position: absolute; top: 0; bottom: 0; width: 4px;
-        background: repeating-linear-gradient(to bottom, #00f0ff 0 2px, transparent 2px 50px); }
-      #visor-l { left: 10px; }
-      #visor-l::after { left: 8px; }
-      #visor-r { right: 10px; transform: scaleX(-1); }
-      #visor-r::after { left: 8px; }
-      /* Laptop resolutions: the HUD keeps its ≤ 8 % screen share (side panels at 86 %). */
-      @media (max-width: 1500px) {
-        #hp, #spd { scale: 0.86; }
-        #dock { scale: 0.86; }
-        #flow { scale: 0.86; transform-origin: top right; }
+      /* 12C-2 pod children: plain flow boxes inside their slides (no own offsets / tilt / scale). */
+      #hp { position: relative; width: auto; }
+      #hp .label { font-size: 10px; letter-spacing: 0.3em; color: var(--vz-dim); display: flex; justify-content: space-between; align-items: baseline; }
+      #hp-num {
+        font-family: var(--hud-font); font-weight: 700; font-style: italic; font-variant-numeric: tabular-nums;
+        font-size: 18px; letter-spacing: 0.05em; color: var(--vz-hi); text-shadow: var(--vz-glow);
       }
-      #hp .label { font-size: 10px; letter-spacing: 0.3em; color: rgba(232, 246, 255, 0.6); display: flex; justify-content: space-between; }
-      #hp-num { font-size: 18px; letter-spacing: 0.05em; color: #f4fdff; }
-      #hp .bar { position: relative; height: 10px; margin-top: 4px; background: rgba(20, 26, 36, 0.75); border: 1px solid rgba(232, 246, 255, 0.25); }
-      #hp-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: linear-gradient(90deg, #e8f6ff, #9ffcff); transition: width 0.08s linear; }
+      #hp .bar { position: relative; height: 10px; margin-top: 4px; background: rgba(4, 20, 32, 0.6); border: 1px solid var(--vz-line); }
+      #hp-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: linear-gradient(90deg, #39e6ff, #b8fbff); transform-origin: 0 50%; transition: transform 0.08s linear; }
       #hp .segs { position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(5, 7, 14, 0.9) 22px 24px); }
       #hp.critical #hp-fill { background: linear-gradient(90deg, #ff1e42, #ff6b7d); }
       #hp.critical #hp-num { color: #ff4d66; text-shadow: 0 0 8px rgba(255, 30, 66, 0.8); }
-      #hp.regen .bar { box-shadow: 0 0 10px rgba(0, 240, 255, 0.75); animation: regenpulse 0.6s ease-in-out infinite; }
-      @keyframes regenpulse { 50% { box-shadow: 0 0 2px rgba(0, 240, 255, 0.3); } }
+      /* 12C-0.2: regen pulse is a static glow layer whose opacity pulses (no animated box-shadow). */
+      #hp .bar::after { content: ''; position: absolute; inset: -3px; pointer-events: none; box-shadow: 0 0 10px rgba(0, 240, 255, 0.75); opacity: 0; }
+      #hp.regen .bar::after { animation: regenpulse 0.6s ease-in-out infinite; }
+      @keyframes regenpulse { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
       #hp-regen { margin-top: 4px; height: 2px; background: rgba(232, 246, 255, 0.12); visibility: hidden; }
-      #hp-regen-fill { height: 100%; width: 0; background: #ffffff; }
+      #hp-regen-fill { height: 100%; width: 100%; background: #ffffff; transform: scaleX(0); transform-origin: 0 50%; }
       #hp-regen.reset { background: rgba(255, 30, 66, 0.85); }
       #hp-regen.reset #hp-regen-fill { background: #ff1e42; }
-      #spd { position: absolute; left: 32px; bottom: 72px; font-size: 11px; letter-spacing: 0.2em; color: rgba(232, 246, 255, 0.7); }
-      #spd-num { font-size: 22px; letter-spacing: 0.04em; color: #f4fdff; }
+      #spd { position: relative; font-size: 11px; letter-spacing: 0.2em; color: var(--vz-dim); white-space: nowrap; }
+      #spd-num {
+        font-family: var(--hud-font); font-weight: 700; font-style: italic; font-variant-numeric: tabular-nums;
+        font-size: 22px; letter-spacing: 0.04em; color: var(--vz-hi); text-shadow: var(--vz-glow);
+      }
       #spd.fast #spd-num { color: #00f0ff; text-shadow: 0 0 10px rgba(0, 240, 255, 0.9); }
-      #dock { position: absolute; right: 32px; bottom: 28px; text-align: right; }
-      #dock .slots { display: flex; gap: 10px; justify-content: flex-end; align-items: flex-end; font-size: 10px; letter-spacing: 0.16em; }
-      #dock .slot { color: rgba(232, 246, 255, 0.45); padding: 4px 6px; border-bottom: 2px solid transparent; transition: all 0.1s; }
-      #dock .slot.active { color: #f4fdff; font-size: 12px; border-bottom-color: #00f0ff; text-shadow: 0 0 8px rgba(0, 240, 255, 0.8); }
+      #dock { position: relative; text-align: right; }
+      #dock .slots { display: flex; gap: 10px; justify-content: flex-end; align-items: flex-end; font-size: 10px; letter-spacing: 0.12em; }
+      #dock .slot { display: inline-block; color: var(--vz-dim); padding: 4px 6px; border-bottom: 2px solid transparent; transform-origin: 50% 100%; transition: color 0.1s, opacity 0.1s; }
+      #dock .slot.active { color: var(--vz-hi); font-size: 10px; transform: scale(1.2); border-bottom-color: var(--vz-core); text-shadow: var(--vz-glow); }
       #dock .slot.pending { color: #ffb800; }
-      #dock .sep { color: rgba(232, 246, 255, 0.3); padding-bottom: 4px; }
+      #dock .sep { color: var(--vz-dim); padding-bottom: 4px; }
       #dock-locked { display: none; margin-left: 4px; padding: 1px 4px; font-size: 9px; color: #05070e; background: #00f0ff; box-shadow: 0 0 8px rgba(0, 240, 255, 0.9); }
       #dock-locked.on { display: inline-block; }
       #dock .ammo { margin-top: 6px; }
-      #ammo-num { font-size: 48px; line-height: 1; color: #f4fdff; }
+      #ammo-num {
+        font-family: var(--hud-font); font-weight: 700; font-style: italic; font-variant-numeric: tabular-nums;
+        font-size: 48px; line-height: 1; color: var(--vz-hi); text-shadow: var(--vz-glow);
+      }
       #ammo-num.low { color: #ff4d66; text-shadow: 0 0 10px rgba(255, 30, 66, 0.7); }
-      #ammo-max { font-size: 16px; color: rgba(232, 246, 255, 0.55); margin-left: 6px; }
-      #ammo-name { font-size: 10px; letter-spacing: 0.24em; color: rgba(232, 246, 255, 0.55); }
+      #ammo-max { font-size: 16px; color: var(--vz-dim); margin-left: 6px; }
+      #ammo-name { font-size: 10px; letter-spacing: 0.24em; color: var(--vz-dim); }
       /* ---------------- Phase 3 combat HUD ---------------- */
       #xh .hm line { stroke-width: 2.2; stroke-linecap: square; }
       #hitmarker { opacity: 0; }
       #hitmarker.on { opacity: 1; }
-      #hitmarker.body line { stroke: #ffffff; }
+      #hitmarker.body line { stroke: #e6feff; }
       #hitmarker.head line { stroke: #ffc93a; stroke-width: 3; filter: drop-shadow(0 0 4px rgba(255, 184, 0, 0.9)); }
       #hitmarker.kill line { stroke: #ff1e42; stroke-width: 2.6; filter: drop-shadow(0 0 4px rgba(255, 30, 66, 0.9)); }
       #hitmarker.headkill line { stroke: #ff1e42; stroke-width: 3.4; filter: drop-shadow(0 0 6px rgba(255, 201, 58, 0.95)); }
@@ -406,8 +520,10 @@
         text-shadow: 3px 0 0 rgba(255, 30, 66, 0.85), -3px 0 0 rgba(0, 240, 255, 0.55), 0 0 22px rgba(255, 30, 66, 0.8);
       }
       #eliminated.on { display: block; animation: elimin 0.5s ease-out both; }
+      #eliminated.on2 { display: block; animation: elimin2 0.5s ease-out both; }
       #eliminated small { font-size: 0.48em; letter-spacing: 0.12em; color: #ff4d66; }
       @keyframes elimin { 0% { opacity: 0; transform: translate(-50%, -50%) skewX(-10deg) scale(1.18); } 18% { opacity: 1; transform: translate(-50%, -50%) skewX(-10deg) scale(1); } }
+      @keyframes elimin2 { 0% { opacity: 0; transform: translate(-50%, -50%) skewX(-10deg) scale(1.18); } 18% { opacity: 1; transform: translate(-50%, -50%) skewX(-10deg) scale(1); } }
       #buffs { position: absolute; left: 50%; top: calc(50% + 100px); transform: translateX(-50%); display: flex; gap: 8px; white-space: nowrap; }
       #buffs span { display: none; padding: 2px 6px; font-size: 10px; letter-spacing: 0.22em; border: 1px solid currentColor; background: rgba(5, 7, 14, 0.45); }
       #buffs span.on { display: inline-block; }
@@ -432,6 +548,7 @@
         opacity: 0; white-space: nowrap;
       }
       #evade.on { animation: evadepop 0.9s ease-out forwards; }
+      #evade.on2 { animation: evadepop2 0.9s ease-out forwards; }
       /* 11A-2 contextual door prompt (below the reticle, between the aim-HP bar and the EVADE pop-up). */
       #interact-prompt {
         position: absolute; left: 50%; top: calc(50% + 58px); transform: translateX(-50%); display: none;
@@ -448,20 +565,28 @@
         text-shadow: 0 0 10px rgba(255, 138, 30, 0.95), 0 0 2px #fff;
       }
       #hud-event.on { animation: evadepop 1.1s ease-out forwards; }
+      #hud-event.on2 { animation: evadepop2 1.1s ease-out forwards; }
+      /* 12C-0.3: every one-shot has an a/b twin (identical frames, distinct names) so JS restarts it without a forced layout. */
       @keyframes evadepop {
         0% { opacity: 0; transform: translateX(-50%) translateY(6px) scale(1.25); }
         12% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
         70% { opacity: 1; }
         100% { opacity: 0; transform: translateX(-50%) translateY(-10px) scale(1); }
       }
+      @keyframes evadepop2 {
+        0% { opacity: 0; transform: translateX(-50%) translateY(6px) scale(1.25); }
+        12% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+        70% { opacity: 1; }
+        100% { opacity: 0; transform: translateX(-50%) translateY(-10px) scale(1); }
+      }
       #sector-hud {
-        position: absolute; left: 50%; top: 20px; transform: translateX(-50%); text-align: center;
-        font-size: 12px; letter-spacing: 0.28em; color: rgba(232, 246, 255, 0.82); white-space: nowrap;
+        position: absolute; left: 50%; top: 50px; transform: translateX(-50%); text-align: center;
+        font-size: 12px; letter-spacing: 0.28em; color: var(--vz-core); white-space: nowrap;
         text-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
       }
       /* 8A-5 district awareness badge beside the sector read-out. */
-      #alert-tag { display: inline-block; margin-left: 12px; padding: 1px 7px 1px 8px; border: 1px solid currentColor; font-size: 10px; letter-spacing: 0.22em; vertical-align: 1px; transition: color 0.2s, background 0.2s; }
-      #alert-tag.st-UNAWARE { color: #4fc3e0; background: rgba(42, 122, 153, 0.12); }
+      #alert-tag { display: inline-block; margin-left: 12px; padding: 1px 7px 1px 8px; border: 1px solid currentColor; font-size: 10px; letter-spacing: 0.22em; vertical-align: 1px; transition: color 0.2s; }
+      #alert-tag.st-UNAWARE { color: var(--vz-core); background: rgba(127, 244, 255, 0.10); }
       #alert-tag.st-ALERT { color: #ffcc22; background: rgba(255, 204, 34, 0.12); }
       #alert-tag.st-DETECTED { color: #ff6a1a; background: rgba(255, 106, 26, 0.16); animation: tagblink 0.5s steps(2) infinite; }
       #alert-tag.st-COMBAT { color: #ff2244; background: rgba(255, 34, 68, 0.18); }
@@ -474,12 +599,12 @@
       #aim-hp-name { font: 500 9px/1 'Rajdhani', 'Segoe UI', sans-serif; letter-spacing: 0.14em; text-transform: lowercase; color: rgba(235, 248, 255, 0.86); text-shadow: 0 0 2px #000; margin-bottom: 3px; white-space: nowrap; }
       #aim-hp-bar { position: relative; height: 3px; background: rgba(10, 14, 20, 0.7); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6); }
       #aim-hp-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: #ff3b5c; box-shadow: 0 0 4px rgba(255, 59, 92, 0.8); transform-origin: 0 50%; }
-      #boss-hud { position: absolute; left: 50%; top: 46px; transform: translateX(-50%); width: 420px; display: none; text-align: center; }
+      #boss-hud { position: absolute; left: 50%; top: 76px; transform: translateX(-50%); width: 420px; display: none; text-align: center; }
       #boss-hud.on { display: block; }
       #boss-name { font-size: 11px; letter-spacing: 0.4em; color: #ffffff; text-shadow: 0 0 8px rgba(255, 0, 85, 0.9); }
       #boss-name.p2 { color: #ff4d86; }
       #boss-bar { position: relative; height: 8px; margin-top: 5px; background: rgba(20, 26, 36, 0.8); border: 1px solid rgba(255, 255, 255, 0.35); }
-      #boss-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; background: linear-gradient(90deg, #ff0055, #ffffff); box-shadow: 0 0 10px rgba(255, 0, 85, 0.7); }
+      #boss-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; transform-origin: 0 50%; background: linear-gradient(90deg, #ff0055, #ffffff); box-shadow: 0 0 10px rgba(255, 0, 85, 0.7); }
       #boss-wings { display: flex; justify-content: space-between; margin-top: 4px; font-size: 9px; letter-spacing: 0.2em; color: rgba(232, 246, 255, 0.7); }
       #boss-wings .w { width: 120px; height: 4px; background: rgba(255, 255, 255, 0.15); position: relative; }
       #boss-wings .w i { position: absolute; left: 0; top: 0; bottom: 0; background: #ffffff; box-shadow: 0 0 6px rgba(255, 255, 255, 0.8); }
@@ -487,29 +612,35 @@
       #boss-down { color: #ffc93a; letter-spacing: 0.3em; visibility: hidden; }
       #boss-down.on { visibility: visible; }
       /* ---------------- Phase 4: FLOW RANK (top-right) ---------------- */
-      #flow { position: absolute; right: 32px; top: 28px; width: 220px; text-align: right; }
+      #flow { position: relative; width: auto; text-align: right; }
       #flow-rank {
         font-family: var(--hud-font); font-size: 64px; line-height: 0.95; font-weight: 800; font-style: italic;
-        letter-spacing: 0.02em; color: #9aa6b8; text-shadow: 0 0 10px rgba(0, 0, 0, 0.8); transition: color 0.15s;
+        letter-spacing: 0.02em; color: var(--vz-core); text-shadow: 0 0 10px rgba(0, 0, 0, 0.8); transition: color 0.15s;
+        transform-origin: 100% 50%;
       }
-      #flow-rank.pop { animation: rankpop 0.35s ease-out; }
-      @keyframes rankpop { 0% { transform: scale(1.35); } 100% { transform: scale(1); } }
-      #flow-rank.r1 { color: #38f8ff; text-shadow: 0 0 10px rgba(0, 240, 255, 0.6); }
-      #flow-rank.r2 { color: #8ffcff; text-shadow: 0 0 14px rgba(0, 240, 255, 0.85); }
+      /* 12C-0.3: rank pop restarts by swapping pop-a / pop-b (twin keyframes); it scales from the right edge to stay inside the glass. */
+      #flow-rank.pop-a { animation: rankpopA 0.35s ease-out; }
+      #flow-rank.pop-b { animation: rankpopB 0.35s ease-out; }
+      @keyframes rankpopA { 0% { transform: scale(1.35); } 100% { transform: scale(1); } }
+      @keyframes rankpopB { 0% { transform: scale(1.35); } 100% { transform: scale(1); } }
+      #flow-rank.r1 { color: var(--vz-core); text-shadow: var(--vz-glow); }
+      #flow-rank.r2 { color: var(--vz-hi); text-shadow: 0 0 14px rgba(0, 240, 255, 0.85); }
       #flow-rank.r3 { color: #ffb800; text-shadow: 0 0 14px rgba(255, 184, 0, 0.85); }
       #flow-rank.r4 { color: #ff2bd6; text-shadow: 0 0 16px rgba(255, 43, 214, 0.9); }
       #flow-rank.r5 { color: #ff1e42; text-shadow: 0 0 18px rgba(255, 30, 66, 0.95), 0 0 2px #fff; }
       #flow-rank.r6 { color: #ffffff; text-shadow: 0 0 18px #38f8ff, 0 0 32px rgba(0, 240, 255, 0.9), 0 0 3px #fff; }
-      #flow-bar { position: relative; height: 4px; margin-top: 6px; background: rgba(232, 246, 255, 0.14); }
-      #flow-fill { position: absolute; right: 0; top: 0; bottom: 0; width: 0; background: #e8f6ff; box-shadow: 0 0 6px rgba(232, 246, 255, 0.7); }
-      #flow-delay { position: absolute; right: 0; top: 6px; height: 1px; width: 0; background: rgba(0, 240, 255, 0.8); }
-      #flow-pts { margin-top: 10px; font-size: 10px; letter-spacing: 0.24em; color: rgba(232, 246, 255, 0.6); }
-      #flow-log { margin-top: 6px; font-size: 11px; letter-spacing: 0.16em; line-height: 1.7; }
-      #flow-log div { color: #e8f6ff; text-shadow: 0 0 6px rgba(0, 0, 0, 0.9); white-space: nowrap; }
+      #flow-bar { position: relative; height: 4px; margin-top: 6px; background: var(--vz-faint); }
+      #flow-fill { position: absolute; right: 0; top: 0; bottom: 0; width: 100%; background: var(--vz-hi); box-shadow: 0 0 6px rgba(127, 244, 255, 0.7); transform: scaleX(0); transform-origin: 100% 50%; }
+      #flow-delay { position: absolute; right: 0; top: 6px; height: 1px; width: 100%; background: rgba(0, 240, 255, 0.8); transform: scaleX(0); transform-origin: 100% 50%; }
+      #flow-pts { margin-top: 8px; font-size: 10px; letter-spacing: 0.24em; color: var(--vz-dim); }
+      #flow-log { margin-top: 4px; font-size: 11px; letter-spacing: 0.16em; line-height: 1.5; }
+      #flow-log div { color: var(--vz-hi); text-shadow: 0 0 6px rgba(0, 0, 0, 0.9); white-space: normal; }
       #flow-log div.fresh { animation: logpop 0.4s ease-out; }
+      #flow-log div.fresh2 { animation: logpop2 0.4s ease-out; }
       #flow-log div.skill { color: #ffd35a; }
       #flow-log div.evade { color: #38f8ff; }
       @keyframes logpop { 0% { opacity: 0; transform: translateX(14px); } 100% { opacity: 1; transform: none; } }
+      @keyframes logpop2 { 0% { opacity: 0; transform: translateX(14px); } 100% { opacity: 1; transform: none; } }
       /* Rank C+: faint cyan glow on the HUD frame. */
       #hud.flow-c #hp .bar, #hud.flow-c #flow-bar { box-shadow: 0 0 8px rgba(0, 240, 255, 0.45); }
       #hud.flow-c #dock .ammo, #hud.flow-c #spd { text-shadow: 0 0 6px rgba(0, 240, 255, 0.35); }
@@ -517,10 +648,12 @@
       /* Sector banner */
       #banner { position: absolute; left: 50%; top: 22%; transform: translateX(-50%); text-align: center; opacity: 0; white-space: nowrap; }
       #banner.on { animation: banner 3.2s ease-out forwards; }
+      #banner.on2 { animation: banner2 3.2s ease-out forwards; }
       #banner .s { font-family: var(--hud-font); font-size: 44px; font-weight: 800; font-style: italic; letter-spacing: 0.1em; color: #f4fdff; text-shadow: 0 0 16px rgba(0, 240, 255, 0.7); }
       #banner .sub { margin-top: 6px; font-size: 12px; letter-spacing: 0.38em; color: var(--wallrun-cyan); }
       #banner .loop { margin-top: 6px; font-size: 11px; letter-spacing: 0.4em; color: #ff4d86; }
       @keyframes banner { 0% { opacity: 0; transform: translateX(-50%) translateY(10px); } 12% { opacity: 1; transform: translateX(-50%); } 75% { opacity: 1; } 100% { opacity: 0; } }
+      @keyframes banner2 { 0% { opacity: 0; transform: translateX(-50%) translateY(10px); } 12% { opacity: 1; transform: translateX(-50%); } 75% { opacity: 1; } 100% { opacity: 0; } }
 
       /* ---------------- Skill modal (3 choices, 450 ms input lock) ---------------- */
       #skill-modal {
@@ -662,6 +795,7 @@
       <div class="row"><label>CAMERA SHAKE</label><div class="seg" id="set-shake"><button type="button" data-v="0">0%</button><button type="button" data-v="0.5">50%</button><button type="button" data-v="1">100%</button></div></div>
       <div class="row"><label>WALL-RUN / SWING ROLL</label><div class="seg" id="set-roll"><button type="button" data-v="0">0%</button><button type="button" data-v="0.5">50%</button><button type="button" data-v="1">100%</button></div></div>
       <div class="row"><label>CENTER ANCHOR DOT</label><div class="seg" id="set-dot"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
+      <div class="row" title="Contextual read-outs slide in when their value changes and slide out after a quiet period"><label>HUD AUTO-HIDE</label><div class="seg" id="set-hudhide"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row"><label for="set-fov">BASE FOV</label><input id="set-fov" type="range" min="75" max="100" step="1" value="84" /><span class="val" id="set-fov-val">84°</span></div>
       <div class="row"><label>LOW LATENCY</label><div class="seg" id="set-latency"><button type="button" data-v="1">ON</button><button type="button" data-v="0">OFF</button></div></div>
       <div class="row"><label>QUALITY</label><div class="seg" id="set-quality"><button type="button" data-v="HIGH">HIGH</button><button type="button" data-v="MEDIUM">MEDIUM</button><button type="button" data-v="LOW">LOW</button></div></div>
@@ -701,8 +835,63 @@
     </div>
     <div id="fader"></div>
     <div id="hud">
-      <div class="visor" id="visor-l"></div>
-      <div class="visor" id="visor-r"></div>
+      <!-- 12C-6 static visor rim: never toggled, never transformed. -->
+      <svg id="vz-frame" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 18 150 Q 4 450 18 750 M 1582 150 Q 1596 450 1582 750" />
+        <path d="M18 150h6M1582 150h-6M17.1 170h6M1582.9 170h-6M16.26 190h6M1583.74 190h-6M15.48 210h6M1584.52 210h-6M14.76 230h6M1585.24 230h-6M14.11 250h6M1585.89 250h-6M13.52 270h6M1586.48 270h-6M12.99 290h6M1587.01 290h-6M12.52 310h6M1587.48 310h-6M12.12 330h6M1587.88 330h-6M11.78 350h6M1588.22 350h-6M11.5 370h6M1588.5 370h-6M11.28 390h6M1588.72 390h-6M11.12 410h6M1588.88 410h-6M11.03 430h6M1588.97 430h-6M11 450h6M1589 450h-6M11.03 470h6M1588.97 470h-6M11.12 490h6M1588.88 490h-6M11.28 510h6M1588.72 510h-6M11.5 530h6M1588.5 530h-6M11.78 550h6M1588.22 550h-6M12.12 570h6M1587.88 570h-6M12.52 590h6M1587.48 590h-6M12.99 610h6M1587.01 610h-6M13.52 630h6M1586.48 630h-6M14.11 650h6M1585.89 650h-6M14.76 670h6M1585.24 670h-6M15.48 690h6M1584.52 690h-6M16.26 710h6M1583.74 710h-6M17.1 730h6M1582.9 730h-6M18 750h6M1582 750h-6" />
+        <path class="maj" d="M18 150h12M1582 150h-12M14.11 250h12M1585.89 250h-12M11.78 350h12M1588.22 350h-12M11 450h12M1589 450h-12M11.78 550h12M1588.22 550h-12M14.11 650h12M1585.89 650h-12M18 750h12M1582 750h-12" />
+        <path class="sweep" d="M 0 60 Q 2 2 60 0 M 1600 60 Q 1598 2 1540 0 M 0 840 Q 2 898 60 900 M 1600 840 Q 1598 898 1540 900" />
+      </svg>
+      <!-- 12C-5 heading tape: #vz-tape ticks are generated once by HudManager. -->
+      <div id="vz-heading">
+        <div class="vz-tape-window"><div id="vz-tape"></div></div>
+        <div class="vz-caret"></div>
+        <svg class="vz-tape-frame" viewBox="0 0 440 30" aria-hidden="true">
+          <path d="M 0.5 -2 V 23 Q 220 31 439.5 23 V -2 M 0.5 -2.5 H 30 M 439.5 -2.5 H 410" />
+        </svg>
+      </div>
+      <!-- 12C-2 corner pods (static tilt) > contextual slides. -->
+      <div class="vz-pod tl" id="vz-pod-tl">
+        <div class="vz-slide vz-fixed" id="vz-radar">
+          <canvas id="radar-canvas" width="136" height="136"></canvas>
+        </div>
+      </div>
+      <div class="vz-pod tr" id="vz-pod-tr">
+        <div class="vz-slide vz-r" id="vz-flow">
+          <div id="flow">
+            <div id="flow-rank">D</div>
+            <div id="flow-bar"><div id="flow-fill"></div><div id="flow-delay"></div></div>
+            <div id="flow-pts">FLOW 0</div>
+            <div id="flow-log"><div></div><div></div><div></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="vz-pod bl" id="vz-pod-bl">
+        <div class="vz-slide vz-l" id="vz-motion">
+          <div id="spd">SPEED <span id="spd-num">0.0</span> m/s · ALT <span id="alt-num">0.0</span> m</div>
+        </div>
+        <div class="vz-slide vz-l" id="vz-vitals">
+          <div id="hp">
+            <div class="label"><span>INTEGRITY</span><span id="hp-num">100</span></div>
+            <div class="bar"><div id="hp-fill"></div><div class="segs"></div></div>
+            <div id="hp-regen"><div id="hp-regen-fill"></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="vz-pod br" id="vz-pod-br">
+        <div class="vz-slide vz-r" id="vz-arms">
+          <div id="dock">
+            <div class="slots">
+              <span class="slot" id="dock-PISTOL">[1] PISTOL</span>
+              <span class="slot" id="dock-SNIPER">[2] SNIPER</span>
+              <span class="sep">|</span>
+              <span class="slot" id="dock-GRAPPLE">[Q/3] STRAND<span id="dock-locked">LOCKED</span></span>
+            </div>
+            <div class="ammo"><span id="ammo-num">8</span><span id="ammo-max">/ 8</span></div>
+            <div id="ammo-name">MK-IV RAIL PISTOL</div>
+          </div>
+        </div>
+      </div>
       <div id="aim-hp"><div id="aim-hp-name"></div><div id="aim-hp-bar"><div id="aim-hp-fill"></div></div></div>
       <svg id="xh" viewBox="-100 -100 200 200">
         <g id="ret-pistol" class="ret">
@@ -753,7 +942,6 @@
       </svg>
       <div id="xh-dot"></div>
       <div id="xh-range"></div>
-      <canvas id="radar-canvas" width="136" height="136"></canvas>
       <div id="evade">EVADE +90</div>
       <div id="interact-prompt"></div>
       <div id="hud-event"></div>
@@ -768,12 +956,6 @@
         <div class="trk"><i></i><i></i><span></span></div>
       </div>
       <div id="sector-hud"><span id="sector-text"></span><span id="alert-tag" class="st-UNAWARE">STEALTH</span></div>
-      <div id="flow">
-        <div id="flow-rank">D</div>
-        <div id="flow-bar"><div id="flow-fill"></div><div id="flow-delay"></div></div>
-        <div id="flow-pts">FLOW 0</div>
-        <div id="flow-log"><div></div><div></div><div></div></div>
-      </div>
       <div id="banner"><div class="s" id="banner-s"></div><div class="sub" id="banner-sub"></div><div class="loop" id="banner-loop"></div></div>
       <div id="boss-hud">
         <div id="boss-name">VALKYRIE-09</div>
@@ -781,22 +963,6 @@
         <div id="boss-wings"><div class="w" id="boss-wl"><i></i></div><span id="boss-down">DOWN — HEAD EXPOSED</span><div class="w" id="boss-wr"><i></i></div></div>
       </div>
       <div id="xh-anchor"></div>
-      <div id="spd">SPEED <span id="spd-num">0.0</span> m/s · ALT <span id="alt-num">0.0</span> m</div>
-      <div id="hp">
-        <div class="label"><span>INTEGRITY</span><span id="hp-num">100</span></div>
-        <div class="bar"><div id="hp-fill"></div><div class="segs"></div></div>
-        <div id="hp-regen"><div id="hp-regen-fill"></div></div>
-      </div>
-      <div id="dock">
-        <div class="slots">
-          <span class="slot" id="dock-PISTOL">[1] PISTOL</span>
-          <span class="slot" id="dock-SNIPER">[2] SNIPER</span>
-          <span class="sep">|</span>
-          <span class="slot" id="dock-GRAPPLE">[Q/3] STRAND<span id="dock-locked">LOCKED</span></span>
-        </div>
-        <div class="ammo"><span id="ammo-num">8</span><span id="ammo-max">/ 8</span></div>
-        <div id="ammo-name">MK-IV RAIL PISTOL</div>
-      </div>
     </div>
     <div id="eliminated"></div>
     <div id="debug-stats" hidden></div>
