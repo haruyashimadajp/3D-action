@@ -870,7 +870,7 @@ export class DestructibleManager implements ProjectileBreakables {
         vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
         vec3 strandV = normalize(cameraPosition - vCityWorld);
         #ifndef STRAND_LITE
-        outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
+        outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
         #endif
         float gFres = pow(1.0 - clamp(abs(dot(strandNw, strandV)), 0.0, 1.0), 3.0);
         float gAlpha = mix(vGPane.z, 0.65, gFres);

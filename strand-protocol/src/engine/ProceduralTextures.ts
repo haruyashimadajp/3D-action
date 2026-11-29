@@ -156,23 +156,31 @@ function grayCss(v01: number): string {
 }
 
 /** Tileable lattice value noise with smoothstep interpolation. */
-class TileableValueNoise {
+/** 12D-1b: exported for the tileability tests. */
+export class TileableValueNoise {
   private readonly lattice: Float32Array;
   constructor(private readonly period: number, rng: () => number) {
     this.lattice = new Float32Array(period * period);
     for (let i = 0; i < this.lattice.length; i++) this.lattice[i] = rng();
   }
-  /** x, y in lattice units; wraps every `period`. */
-  sample(x: number, y: number): number {
+  /**
+   * x, y in lattice units; wraps every `period`. 12D-1b: an integer `wrap` (an fbm octave frequency) makes the
+   * lattice periodic at `wrap` instead — the lattice row/column `wrap` reuses row/column 0. For `wrap` a multiple of
+   * `period` this is identical to the plain wrap; otherwise only the last cell (`wrap − 1 → wrap`) changes.
+   */
+  sample(x: number, y: number, wrap = 0): number {
     const p = this.period;
     const xi = Math.floor(x);
     const yi = Math.floor(y);
     const xf = x - xi;
     const yf = y - yi;
-    const x0 = ((xi % p) + p) % p;
-    const y0 = ((yi % p) + p) % p;
-    const x1 = (x0 + 1) % p;
-    const y1 = (y0 + 1) % p;
+    const W = wrap > 0 ? wrap : p;
+    const xw = ((xi % W) + W) % W;
+    const yw = ((yi % W) + W) % W;
+    const x0 = xw % p;
+    const y0 = yw % p;
+    const x1 = ((xw + 1) % W) % p;
+    const y1 = ((yw + 1) % W) % p;
     const l = this.lattice;
     const a = l[y0 * p + x0];
     const b = l[y0 * p + x1];
@@ -184,14 +192,20 @@ class TileableValueNoise {
   }
 }
 
-/** Fractal value noise, tileable over [0,1)² when sampled with u,v in [0,1). */
-function fbm(noises: TileableValueNoise[], basePeriod: number, u: number, v: number): number {
+/**
+ * Fractal value noise over u,v in [0,1). 12D-1b: only `tile = true` is truly tileable over [0,1)² — every octave
+ * wraps at its own integer frequency (`basePeriod · 2^o`). Without it each octave wraps at the lattice period
+ * (128 / 256), so the u = 1 → 0 and v = 1 → 0 edges do NOT match: the road ASPHALT tile and the roof / concrete /
+ * expressway-concrete set showed a hard seam (puddles cut in half, roughness jump) on every tile line, e.g. the
+ * world x = 0 line under the S1 expressway. Kept opt-in so the un-tiled archDetail set stays byte-identical.
+ */
+export function fbm(noises: TileableValueNoise[], basePeriod: number, u: number, v: number, tile = false): number {
   let amp = 0.5;
   let sum = 0;
   let norm = 0;
   let freq = basePeriod;
   for (let o = 0; o < noises.length; o++) {
-    sum += noises[o].sample(u * freq, v * freq) * amp;
+    sum += noises[o].sample(u * freq, v * freq, tile ? freq : 0) * amp;
     norm += amp;
     amp *= 0.5;
     freq *= 2;
@@ -199,16 +213,35 @@ function fbm(noises: TileableValueNoise[], basePeriod: number, u: number, v: num
   return sum / norm;
 }
 
+/** Canvas-space pixel rectangle of one atlas region (+ optional content period in px, default w / h). */
+interface PixelRect {
+  readonly x0: number;
+  readonly y0: number;
+  readonly w: number;
+  readonly h: number;
+  readonly periodX?: number;
+  readonly periodY?: number;
+}
+
 /**
  * Sobel normal-map generation from a height field (wrap-around sampling = tileable).
  * Output: tangent-space normal in RGB (OpenGL convention, +Y up).
+ * 12D-1b: with `rect`, only that region is written and its Sobel taps wrap INSIDE the region (an atlas tile that the
+ * shader repeats with `fract()` gets matching edge normals instead of a slope towards the neighbouring tile).
  */
-function sobelNormalMap(height: Float32Array, w: number, h: number, strength: number): ImageData {
-  const out = new ImageData(w, h);
+function sobelNormalMap(height: Float32Array, w: number, h: number, strength: number, out = new ImageData(w, h), rect?: PixelRect): ImageData {
   const d = out.data;
-  const hAt = (x: number, y: number): number => height[((y + h) % h) * w + ((x + w) % w)];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
+  const rx = rect ? rect.x0 : 0;
+  const ry = rect ? rect.y0 : 0;
+  const rw = rect ? rect.w : w;
+  const rh = rect ? rect.h : h;
+  const px = rect?.periodX ?? rw;
+  const py = rect?.periodY ?? rh;
+  // Taps are ±1 texel: one step out of the region re-enters one content period away (periodic content).
+  const wrapL = (l: number, n: number, p: number): number => (l < 0 ? l + p : l >= n ? l - p : l);
+  const hAt = (x: number, y: number): number => height[(ry + wrapL(y - ry, rh, py)) * w + (rx + wrapL(x - rx, rw, px))];
+  for (let y = ry; y < ry + rh; y++) {
+    for (let x = rx; x < rx + rw; x++) {
       const tl = hAt(x - 1, y - 1);
       const t = hAt(x, y - 1);
       const tr = hAt(x + 1, y - 1);
@@ -267,10 +300,14 @@ function normalTextureFromHeight(
   h: number,
   strength: number,
   anisotropy: number,
+  regions?: readonly PixelRect[],
 ): THREE.CanvasTexture {
   const heights = readHeight(heightCtx, w, h);
   const [nc, nctx] = makeCanvas(w, h);
-  nctx.putImageData(sobelNormalMap(heights, w, h, strength), 0, 0);
+  const img = sobelNormalMap(heights, w, h, strength);
+  // 12D-1b: atlas tiles repeated with fract() re-run the Sobel pass with region-local wrap.
+  if (regions) for (const r of regions) sobelNormalMap(heights, w, h, strength, img, r);
+  nctx.putImageData(img, 0, 0);
   return finalizeTexture(nc, THREE.NoColorSpace, anisotropy);
 }
 
@@ -769,9 +806,9 @@ function generateRoofSet(anisotropy: number): PbrTextureSet {
     for (let x = 0; x < S; x++) {
       const u = x / S;
       const v = y / S;
-      const g = fbm(grain, 32, u, v);
+      const g = fbm(grain, 32, u, v, true);
       const speck = grain[4].sample(u * 256, v * 256);
-      const p = fbm(puddleN, 3, u, v);
+      const p = fbm(puddleN, 3, u, v, true);
       // Puddle mask: smooth threshold on low-frequency noise.
       const m = clamp((p - 0.53) / 0.06, 0, 1);
       const pm = m * m * (3 - 2 * m);
@@ -903,6 +940,13 @@ export interface AtlasRegion {
   readonly tileAlong: number;
 }
 
+/**
+ * 12D-1b: the road shader samples each atlas region inset by this many texels on every side (bilinear never reads a
+ * neighbouring region at mip 0–1). The region content is generated periodic over exactly that inset span, so the
+ * `fract()` wrap from the last sampled texel back to the first is seamless.
+ */
+export const ROAD_ATLAS_INSET_PX = 1.5;
+
 export const ROAD_ATLAS = {
   LANES4: { u0: 0.0, v0: 0.0, u1: 0.5, v1: 1.0, tileAcross: 14, tileAlong: 28 },
   LANES2: { u0: 0.5, v0: 0.0, u1: 0.75, v1: 0.5, tileAcross: 10, tileAlong: 20 },
@@ -924,7 +968,7 @@ function generateRoadAtlas(anisotropy: number): PbrTextureSet {
   hexToLinearRgb(COLORS.ROOF_WET, baseLin);
 
   /** Canvas-space pixel rect of a region (canvas y grows downward; uv v grows upward). */
-  const px = (r: AtlasRegion): { x0: number; y0: number; w: number; h: number } => ({
+  const px = (r: AtlasRegion): PixelRect => ({
     x0: Math.round(r.u0 * S),
     y0: Math.round((1 - r.v1) * S),
     w: Math.round((r.u1 - r.u0) * S),
@@ -933,6 +977,7 @@ function generateRoadAtlas(anisotropy: number): PbrTextureSet {
 
   // --- Asphalt base + puddles, tileable inside each region ---
   const regions: AtlasRegion[] = [ROAD_ATLAS.LANES4, ROAD_ATLAS.LANES2, ROAD_ATLAS.CROSSWALK, ROAD_ATLAS.ASPHALT];
+  const INS = ROAD_ATLAS_INSET_PX;
   for (const r of regions) {
     const { x0, y0, w, h } = px(r);
     const grain: TileableValueNoise[] = [];
@@ -942,14 +987,17 @@ function generateRoadAtlas(anisotropy: number): PbrTextureSet {
       pud.push(new TileableValueNoise(128, rng));
     }
     // Puddle period scales with the tile's world size so puddles keep a ~3–6 m scale.
-    const pudPeriod = Math.max(1, Math.round(Math.max(r.tileAcross, r.tileAlong) / 7));
+    // 12D-1b: ≥ 2 — a tileable period-1 octave is a single constant (it would flood or dry the whole CROSSWALK tile).
+    const pudPeriod = Math.max(2, Math.round(Math.max(r.tileAcross, r.tileAlong) / 7));
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
-        const u = x / w;
-        const v = y / h;
-        const g = fbm(grain, 8, u, v);
-        const speck = grain[4].sample(u * 128, v * 128);
-        const p = fbm(pud, pudPeriod, u, v);
+        // 12D-1b: u, v = 0 … 1 over the SAMPLED span (texel centres x0 + INS … x0 + w − INS), tileable fbm → the
+        // wrap from the last sampled texel to the first lands on continuous noise (was a 3-texel jump + fbm seam).
+        const u = (x + 0.5 - INS) / (w - 2 * INS);
+        const v = (y + 0.5 - INS) / (h - 2 * INS);
+        const g = fbm(grain, 8, u, v, true);
+        const speck = grain[4].sample(u * 128, v * 128, 128);
+        const p = fbm(pud, pudPeriod, u, v, true);
         const m = clamp((p - 0.55) / 0.06, 0, 1);
         const pm = m * m * (3 - 2 * m);
         const gi = (y0 + y) * S + (x0 + x);
@@ -1114,7 +1162,14 @@ function generateRoadAtlas(anisotropy: number): PbrTextureSet {
 
   const map = finalizeTexture(albC, THREE.SRGBColorSpace, anisotropy);
   const roughnessMap = finalizeTexture(rghC, THREE.NoColorSpace, anisotropy);
-  const normalMap = normalTextureFromHeight(hgt, S, S, 0.65, anisotropy);
+  const normalMap = normalTextureFromHeight(
+    hgt,
+    S,
+    S,
+    0.65,
+    anisotropy,
+    regions.map((r) => ({ ...px(r), periodX: px(r).w - 2 * INS, periodY: px(r).h - 2 * INS })),
+  );
   return { map, roughnessMap, normalMap };
 }
 

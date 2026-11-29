@@ -42,7 +42,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { ARCHETYPE, BALCONY, CITY_FX, CITY_SHADING, COLORS, FACADE, FIRE_ESCAPE, LEVEL, LIMITS, MATERIALS, NEON_BLOOM, PHYSICS, RENDER, SILHOUETTE, createRng, clamp } from '../config/constants';
 import { ARCH_A, ARCH_B, ARCH_C, ARCH_D, GLSL_FACADE, facadeFloorY, facadeRoomState, faceKey, isMachineFloor, roomOffset, roomsPerTile, seedInt } from './FacadeLighting';
 import { SECTORS, type MegaStructureKind, type SectorDef } from '../config/skills';
-import { MEGA_ATLAS, NEON_STRIP_GLOW, ROAD_ATLAS, SIGN_ATLAS, type AtlasRegion, type ProceduralTextureLibrary } from '../engine/ProceduralTextures';
+import { MEGA_ATLAS, NEON_STRIP_GLOW, ROAD_ATLAS, ROAD_ATLAS_INSET_PX, SIGN_ATLAS, type AtlasRegion, type ProceduralTextureLibrary } from '../engine/ProceduralTextures';
 import {
   GRAMMAR,
   PAINT,
@@ -1062,6 +1062,53 @@ export function lightningAt(t: number, out?: LightningSample): LightningSample {
 const MAX_LIGHTS = RENDER.CITY_LIGHTS_MAX;
 const CORNERS_4: ReadonlyArray<readonly [number, number]> = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
 
+/**
+ * 12D-1b geometric specular anti-aliasing (Kaplanyan–Hoffman / Tokuyoshi, Filament form). three r187 widens
+ * roughness by `geometryRoughness` of the NON-perturbed normal only; normal-map variance (metal facades, steel, car
+ * paint, props, wet asphalt) is the dominant shimmer source. The screen-space variance of the FINAL normal widens the
+ * BRDF lobe only — `roughnessFactor` itself stays untouched (it is reused as the wet / streak / oil-slick mask).
+ * `STRAND_SPECAA_KAPPA` is a per-material define (`setSpecAAKappa`): 0.18 default (facades, steel, cars, props),
+ * 0.03 for the mirror-wet ground (road + puddles, puddled concrete, expressway concrete, canal water).
+ */
+export const SPEC_AA = { SIGMA2: 0.25, KAPPA: 0.18, KAPPA_MIRROR: 0.03 } as const;
+
+/** TS port of `strandSpecAA` (tests): `sumSqDeriv` = |dFdx(n)|² + |dFdy(n)|² of the final view-space normal. */
+export function specAARoughness(r: number, sumSqDeriv: number, kappa: number): number {
+  const variance = SPEC_AA.SIGMA2 * sumSqDeriv;
+  const kernel = Math.min(2 * variance, kappa);
+  const a = r * r;
+  return Math.sqrt(Math.sqrt(clamp(a * a + kernel, 0, 1)));
+}
+
+/** Per-material spec-AA kernel cap (a material define → part of three's program cache key, no key-string bump). */
+export function setSpecAAKappa(mat: THREE.Material, kappa: number): void {
+  const m = mat as THREE.Material & { defines?: Record<string, string> };
+  m.defines = { ...(m.defines ?? {}), STRAND_SPECAA_KAPPA: kappa.toFixed(3) };
+}
+
+export const GLSL_SPEC_AA = /* glsl */ `
+  #ifndef STRAND_SPECAA_KAPPA
+  #define STRAND_SPECAA_KAPPA ${SPEC_AA.KAPPA.toFixed(3)}
+  #endif
+  float strandSpecAA(vec3 n, float r) {
+    vec3 du = dFdx(n);
+    vec3 dv = dFdy(n);
+    float variance = ${SPEC_AA.SIGMA2.toFixed(2)} * (dot(du, du) + dot(dv, dv));
+    float kernel = min(2.0 * variance, STRAND_SPECAA_KAPPA);
+    float a = r * r;
+    return sqrt(sqrt(clamp(a * a + kernel, 0.0, 1.0)));
+  }
+`;
+
+/**
+ * Replaces `#include <lights_physical_fragment>`: by then the normal is final (normal maps, ripples and every custom
+ * perturbation done) and so is `roughnessFactor` (several kits re-assign it inside emissivemap_fragment, AFTER the
+ * normal maps). Main scope → uniform control flow for the derivatives. Only the BRDF lobe widens.
+ */
+export const GLSL_SPEC_AA_APPLY = /* glsl */ `#include <lights_physical_fragment>
+  float strandSpecR = strandSpecAA(normal, roughnessFactor);
+  material.roughness = min(max(material.roughness, strandSpecR), 1.0);`;
+
 /** Analytic GGX reflections of the nearest city lights (wet streets, puddles, canal water). */
 const GLSL_CITY_LIGHTS = /* glsl */ `
   uniform vec3 uCityLightPos[${MAX_LIGHTS}];
@@ -1071,7 +1118,8 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
   uniform float uHeightFog;
   varying vec3 vCityWorld;
   varying vec3 vCityWorldN;
-  vec3 strandCityLights(vec3 P, vec3 N, vec3 V, vec3 albedo, float rough, float metal) {
+  // 12D-1b: rough = spec-AA-filtered BRDF roughness (strandSpecR); gateRough = unfiltered roughnessFactor (wet gates).
+  vec3 strandCityLights(vec3 P, vec3 N, vec3 V, vec3 albedo, float rough, float metal, float gateRough) {
     const float R2 = ${(RENDER.CITY_LIGHT_RANGE_M * RENDER.CITY_LIGHT_RANGE_M).toFixed(1)};
     vec3 acc = vec3(0.0);
     float a = max(rough * rough, 0.0025);
@@ -1098,7 +1146,7 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
       // 7B-1: wet horizontal surfaces (street, puddles, canal) add an anisotropic GGX lobe stretched along the
       // horizontal view direction — lights smear into long vertical streaks toward the camera, and the rain
       // ripple normals make them waver.
-      if (N.y > 0.75 && rough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}) {
+      if (N.y > 0.75 && gateRough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}) {
         vec3 Ta = vec3(V.x, 0.0, V.z);
         Ta = normalize(Ta + vec3(1e-4, 0.0, 0.0));
         vec3 Ba = normalize(cross(N, Ta));
@@ -1109,7 +1157,7 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
         float bh = dot(Hh, Ba);
         float dA = th * th / (ax * ax) + bh * bh / (ay * ay) + NdH * NdH;
         float Da = min(1.0 / (3.14159 * ax * ay * dA * dA), 60.0);
-        float wet = 1.0 - smoothstep(${(RENDER.STREAK_MAX_ROUGHNESS * 0.65).toFixed(3)}, ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}, rough);
+        float wet = 1.0 - smoothstep(${(RENDER.STREAK_MAX_ROUGHNESS * 0.65).toFixed(3)}, ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}, gateRough);
         spec += F * Da * Vis * wet * ${RENDER.STREAK_GAIN.toFixed(2)} * uStreakGain;
       }
       vec3 diff = albedo * (1.0 - metal) * 0.31831;
@@ -1123,7 +1171,7 @@ const GLSL_CITY_LIGHTS_APPLY = /* glsl */ `
   {
     vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
     vec3 strandV = normalize(cameraPosition - vCityWorld);
-    outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
+    outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
   }
   #include <opaque_fragment>
 `;
@@ -1675,7 +1723,8 @@ export class CityBuilder {
         #endif`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${GLSL_CITY_LIGHTS}`)
+      .replace('#include <common>', `#include <common>\n${GLSL_SPEC_AA}\n${GLSL_CITY_LIGHTS}`)
+      .replace('#include <lights_physical_fragment>', GLSL_SPEC_AA_APPLY)
       .replace('#include <opaque_fragment>', apply)
       .replace('#include <fog_fragment>', `#include <fog_fragment>\n${GLSL_HEIGHT_FOG}`);
   }
@@ -1804,7 +1853,7 @@ export class CityBuilder {
         vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
         vec3 strandV = normalize(cameraPosition - vCityWorld);
         if (uWallLights > 0.5 && vStrandY < ${CS.WALL_LIGHT_MAX_Y.toFixed(1)}) {
-          outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
+          outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
         }
         float side = 1.0 - vTop;
         // 6A-1: dark glass mirrors the violet night-sky glow at grazing angles (Fresnel), never at normal incidence.
@@ -2140,6 +2189,8 @@ export class CityBuilder {
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${GLSL_PUDDLE_RIPPLES}`);
       injectVertexAo(shader);
     };
+    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (puddled sidewalk / plaza / rooftop concrete).
+    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-concrete-v14';
     return mat;
   }
@@ -2343,6 +2394,8 @@ export class CityBuilder {
             reflectedLight.directSpecular *= mix(vec3(1.0), sFilm * 1.7, sK);
           }`);
     };
+    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (road asphalt + gutter puddles).
+    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-road-v16';
     return mat;
   }
@@ -2376,6 +2429,8 @@ export class CityBuilder {
             normal = normalize(mat3(viewMatrix) * nW);
           }`);
     };
+    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (canal water).
+    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-water-v11';
     return mat;
   }
@@ -2393,6 +2448,8 @@ export class CityBuilder {
       this.injectCityLights(shader);
       injectVertexAo(shader);
     };
+    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (expressway concrete).
+    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-hwconcrete-v12';
     return mat;
   }
@@ -3118,7 +3175,9 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
           '#include <begin_vertex>\nvMechDuct = aInstVar;\nif (abs(aPart - aInstVar) > 0.5) transformed = vec3(0.0);',
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying float vMechDuct;')
+        .replace('#include <common>', `#include <common>\nvarying float vMechDuct;\n${GLSL_SPEC_AA}`)
+        // 12D-1b: this hook replaces the machinery material's own (no city-light injector) → spec AA added explicitly.
+        .replace('#include <lights_physical_fragment>', GLSL_SPEC_AA_APPLY)
         .replace('#include <map_fragment>', `#include <map_fragment>\nif (vMechDuct > 0.5) diffuseColor.rgb = ${dv};`)
         .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nif (vMechDuct > 0.5) roughnessFactor = 0.30;')
         .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nif (vMechDuct > 0.5) metalnessFactor = 0.90;')
@@ -4410,7 +4469,7 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
     };
 
     const atlasAttr = (r: AtlasRegion): number[] => {
-      const inset = 1.5 / RENDER.ROAD_TEX_SIZE;
+      const inset = ROAD_ATLAS_INSET_PX / RENDER.ROAD_TEX_SIZE;
       return [r.u0 + inset, r.v0 + inset, r.u1 - inset, r.v1 - inset];
     };
     /** Flat (or sloped) road quad along `axis`: lateral [l0,l1], along [a0,a1], heights y0 → y1 along. */
