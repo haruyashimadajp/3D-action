@@ -28,7 +28,7 @@ Each Claude prompt carries:
 ## Deliberately NOT in 12D (director testing)
 
 - **Moon shadows by default.** In an S1 ON/OFF comparison the night frame was visually unchanged, at +3 draw calls.
-- **SMAA.** It is spatial only and does not cure the specular shimmer; 12D-1b handles that at the source.
+- **SMAA.** It is spatial only and does not cure the specular shimmer. The 12D-1b spec-AA attempt failed Gate S and is reverted in §2.0. The residual shimmer (interior parallax, room lights, mullions, rain) stays open.
 
 ## Facts for the implementer (verified)
 
@@ -369,7 +369,80 @@ Suspects, in order:
 
 # 12D-2 — Readability & polish backlog (prompt 3, after 1b passes audit)
 
-Four small items. One lead implementation, ≤ 5 files.
+Four small items plus the §2.0 revert. One lead implementation, about 7 files.
+
+## 2.0 Revert the 12D-1b specular AA (director decision after the 12D-1b audit)
+
+12D-1b Gate S failed, so §1b.1 is removed. §1b.2 (the seam / texture-tiling fix) **stays**.
+
+**Evidence** from the 12D-1b report, two seeded runs:
+
+| View | Before | After | Result |
+|---|---|---|---|
+| V1 road | 0.165–0.167 | 0.168 | ≈ 0 % (+1–2 %, noise) |
+| V2 facade | 0.463–0.467 | 0.494–0.510 | +7–9 %, **worse**; mean luma −4.5…−5 % (gate ≤ 4 %) |
+| V3 deck | 0.519 / 0.682 | 0.504 | noise |
+
+Even with a larger kappa, uncapped, the reduction was only −8 % / −15 %. The residual shimmer comes from interior parallax, room lights, mullions and rain. The helper costs ALU on every city fragment for no measured benefit.
+
+**Do §2.0 FIRST**, before the 2.1–2.4 edits.
+
+§2.0 restores the `b25085e` shader state, so it does not count as a risky render-path change against the batch rule.
+
+### Method
+
+1. **`CityBuilder.ts`.** Reverse-apply every hunk of `git show 4964c73 -- strand-protocol/src/world/CityBuilder.ts` **except** the `ROAD_ATLAS_INSET_PX` import (line ~45) and the `atlasAttr` inset hunk. This removes:
+   - the exports `SPEC_AA`, `specAARoughness`, `setSpecAAKappa`, `GLSL_SPEC_AA`, `GLSL_SPEC_AA_APPLY`, plus their docblock;
+   - the `GLSL_SPEC_AA` inclusion and the `lights_physical_fragment` replacement in the injector;
+   - the 4 `setSpecAAKappa(...)` calls and their comments;
+   - in RoofMechKit: the `#include <common>` replacement goes back to exactly `'#include <common>\nvarying float vMechDuct;'`, the `lights_physical_fragment` replacement goes, and so does its comment;
+   - in `strandCityLights`: the original signature `(P, N, V, albedo, rough, metal)`, the two gate expressions back on `rough`, and the `// 12D-1b: rough = …` comment removed.
+2. **The other two files.** `git checkout b25085e -- src/world/CityPropMeshes.ts src/entities/DestructibleManager.ts`. This is exact, because the call site is their only 12D-1b change.
+3. **Call sites.** All **4** become exactly `strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor)`:
+   - `CityBuilder.ts` ×2: the injector apply ~1174 and the building wall-lights ~1856;
+   - `CityPropMeshes.ts` ×1;
+   - `DestructibleManager.ts` ×1.
+
+   Change them **in the same edit** that removes `GLSL_SPEC_AA_APPLY`. `strandSpecR` is declared only there, and tsc / vite cannot catch a dangling reference.
+4. **Do NOT:**
+   - `git revert 4964c73`;
+   - check out `CityBuilder.ts` or `ProceduralTextures.ts` from `b25085e`.
+5. **No `customProgramCacheKey` bumps.**
+
+### Must stay untouched
+
+- **All of `ProceduralTextures.ts`** (zero §2.0 changes).
+- **In `CityBuilder.ts`:** the `ROAD_ATLAS_INSET_PX` import and the `atlasAttr` inset line.
+
+### Tests (`tests/phase12d1b.test.ts`)
+
+Delete:
+- tests 1–4 (lines ~35–109);
+- the line-9 import (`GLSL_SPEC_AA, GLSL_SPEC_AA_APPLY, SPEC_AA, specAARoughness`);
+- the spec-AA half of the header comment.
+
+Keep tests 5–6 and the `rng` / `section` / `CITY_SRC` / `TEX_SRC` helpers byte-identical.
+
+Add one guard test:
+- `CityBuilder.ts`, `CityPropMeshes.ts` and `DestructibleManager.ts` contain none of `strandSpecAA|strandSpecR|STRAND_SPECAA_KAPPA|setSpecAAKappa|GLSL_SPEC_AA|SPEC_AA|specAARoughness|gateRough`;
+- the 6-argument call above appears 2 / 1 / 1 times in those files.
+
+Add one shader-string test, using the existing phase10d pattern (`new CityBuilder(mockTextures())`, `onBeforeCompile` on a `THREE.ShaderLib.standard` copy):
+- run `cityLightInjector`, plus `onBeforeCompile` of `roadMat`, `buildingMat` and `roofMech.material` (private fields via cast);
+- each fragment string has no `strandSpecAA|strandSpecR|STRAND_SPECAA_KAPPA`;
+- each still contains `#include <lights_physical_fragment>`;
+- none of the road, water, highway-concrete or concrete materials has `defines.STRAND_SPECAA_KAPPA`.
+
+### Gate (2.0)
+
+1. **Diff check, right after §2.0 and before 2.1–2.4:**
+   - `git diff b25085e -- src/world/CityPropMeshes.ts src/entities/DestructibleManager.ts` is empty;
+   - `git diff b25085e -- src/world/CityBuilder.ts` shows only the import and `atlasAttr` hunks.
+2. **Render check.** Take a frozen-clock, same-pose S1 spawn frame of that tree. It must match a scratch build of `b25085e` + 4964c73's `ProceduralTextures.ts` + its `atlasAttr` hunk, with mean |Δ| < 0.5. Show the A/B pair.
+3. **Build, tests, Gate W.** Build and tests pass, and 12D-1a Gate W is still 0 (S1, S4 HIGH).
+
+This brings 12D-2 to **five** items (2.0–2.4), still within the batch rule.
+
 
 ## 2.1 Heading tape legibility (12C follow-up, `index.html`)
 
@@ -411,6 +484,18 @@ Red/magenta/blue ads (L ≤ 0.55) are untouched. This is a ShaderMaterial, so do
 
 **Test:** C¹ continuity at L = K, and the asymptote < M.
 
+**Director decision during 12D-2 (supersedes the §2.2 knee and Gate L above):**
+- The plain luma knee could not meet Gate L: the white title glyphs on every ad sit above K, so red/magenta ads dropped −6…−34 %. Also, at 30 m the lime ad barely clips at all.
+- **Knee.** Weight the knee by the saturation of the un-kneed colour, so white glyphs are left alone:
+  `c *= mix(1.0, Lc / L, smoothstep(MEGA_KNEE_SAT_LO, MEGA_KNEE_SAT_HI, sat))`.
+  - Tuning: K ∈ [0.60, 0.85], M ∈ [1.00, 1.40], SAT_LO/HI within ±0.1 of 0.25 / 0.6.
+  - Shipped: K 0.80, M 1.30, SAT 0.15 / 0.50.
+- **Revised Gate L** (all against 4964c73):
+  - **Lime/yellow:** 15 m with the rank-A neon boost. Clipped pixels must fall ≥ 50 %, counting only pixels whose un-kneed colour has sat ≥ 0.25. Report the all-pixel reduction too.
+  - **Red/magenta/pink:** at 15 m and 30 m, mean luma changes ≤ 6 %.
+  - **Lime at 30 m:** no regression.
+- **Fallback:** if the experiment failed, ship the plain K0.85/M1.40 knee. Never K0.85/M1.20.
+
 ## 2.3 Debris scales with the prop (11B follow-up, `DestructibleManager.spawnPropDebris`)
 
 Destructible half-extents come from `PROP_DEFS` (`CityProps.ts:~132-144`). Vending machines and dumpsters are **not** destructible.
@@ -446,11 +531,13 @@ Destructible half-extents come from `PROP_DEFS` (`CityProps.ts:~132-144`). Vendi
 - The screenshots for gates L and D, plus the tape crops.
 - An auditor pass.
 
-**Files (~5):**
+**Files (~7):**
 - `index.html`;
 - `CityBuilder.ts`;
 - `DestructibleManager.ts`;
+- `CityPropMeshes.ts`;
 - `ViewModelRenderer.ts`;
+- `tests/phase12d1b.test.ts`;
 - `tests/phase12d2.test.ts`.
 
-**Commit title:** `Phase 12D-2: legible heading tape, billboard luminance soft-knee, prop-scaled debris slabs, pistol empty stub 0.28 (+0 calls)`
+**Commit title:** `Phase 12D-2: revert 12D-1b spec AA, legible heading tape, billboard luminance soft-knee, prop-scaled debris slabs, pistol empty stub 0.28 (+0 calls)`

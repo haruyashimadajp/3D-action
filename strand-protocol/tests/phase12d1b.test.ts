@@ -1,19 +1,19 @@
 /**
- * PHASE 12D-1b — geometric specular AA (per-material kappa, BRDF-only) + the x = 0 expressway seam root-cause fix
- * (non-tileable road / roof textures: fbm wrapped at the lattice period, not the octave frequency).
+ * PHASE 12D-1b — the x = 0 expressway seam root-cause fix (non-tileable road / roof textures: fbm wrapped at the
+ * lattice period, not the octave frequency). 12D-2 §2.0: the 12D-1b specular AA is reverted; guards below.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ROAD_ATLAS_INSET_PX, TileableValueNoise, fbm } from '../src/engine/ProceduralTextures';
-import { GLSL_SPEC_AA, GLSL_SPEC_AA_APPLY, SPEC_AA, specAARoughness } from '../src/world/CityBuilder';
+import * as THREE from 'three';
+import type { PbrTextureSet, ProceduralTextureLibrary } from '../src/engine/ProceduralTextures';
+import { CityBuilder } from '../src/world/CityBuilder';
 
 const CITY_SRC = readFileSync('src/world/CityBuilder.ts', 'utf8');
 const TEX_SRC = readFileSync('src/engine/ProceduralTextures.ts', 'utf8');
 const PROPS_SRC = readFileSync('src/world/CityPropMeshes.ts', 'utf8');
 const DEST_SRC = readFileSync('src/entities/DestructibleManager.ts', 'utf8');
-const ENEMY_SRC = readFileSync('src/entities/EnemyManager.ts', 'utf8');
-const VM_SRC = readFileSync('src/player/ViewModelKit.ts', 'utf8');
 
 /** Deterministic rng for the noise lattices. */
 function rng(seed: number): () => number {
@@ -31,82 +31,6 @@ function section(src: string, start: string, end: string): string {
   const j = src.indexOf(end, i + start.length);
   return src.slice(i, j < 0 ? undefined : j);
 }
-
-test('12D-1b specAARoughness: = r at zero variance, monotonic, capped by kappa', () => {
-  for (const r of [0.05, 0.13, 0.3, 0.6, 1]) {
-    assert.ok(Math.abs(specAARoughness(r, 0, SPEC_AA.KAPPA) - r) < 1e-12, `r=${r}`);
-    let prev = r;
-    for (let k = 1; k <= 60; k++) {
-      const v = specAARoughness(r, k * 0.01, SPEC_AA.KAPPA);
-      assert.ok(v >= prev - 1e-12, 'monotonic in variance');
-      prev = v;
-    }
-    // Saturated kernel = exactly the kappa cap.
-    const cap = Math.min(1, Math.pow(r ** 4 + SPEC_AA.KAPPA, 0.25));
-    assert.ok(Math.abs(specAARoughness(r, 1e6, SPEC_AA.KAPPA) - cap) < 1e-12);
-    assert.ok(specAARoughness(r, 1e6, SPEC_AA.KAPPA_MIRROR) <= specAARoughness(r, 1e6, SPEC_AA.KAPPA));
-  }
-  // The mirror-wet cap keeps a 0.13 puddle below 0.45 even at infinite normal variance.
-  assert.ok(specAARoughness(0.13, 1e6, 0.03) < 0.45);
-  assert.equal(SPEC_AA.KAPPA, 0.18);
-  assert.equal(SPEC_AA.KAPPA_MIRROR, 0.03);
-});
-
-test('12D-1b GLSL helper matches the spec form and only widens the BRDF lobe', () => {
-  assert.match(GLSL_SPEC_AA, /#ifndef STRAND_SPECAA_KAPPA\s+#define STRAND_SPECAA_KAPPA 0\.180/);
-  assert.match(GLSL_SPEC_AA, /float strandSpecAA\(vec3 n, float r\)/);
-  assert.match(GLSL_SPEC_AA, /dFdx\(n\)[\s\S]*dFdy\(n\)/);
-  assert.match(GLSL_SPEC_AA, /0\.25 \* \(dot\(du, du\) \+ dot\(dv, dv\)\)/);
-  assert.match(GLSL_SPEC_AA, /min\(2\.0 \* variance, STRAND_SPECAA_KAPPA\)/);
-  assert.match(GLSL_SPEC_AA, /sqrt\(sqrt\(clamp\(a \* a \+ kernel, 0\.0, 1\.0\)\)\)/);
-  // Applied right after lights_physical_fragment (final normal + final roughnessFactor), roughnessFactor untouched.
-  assert.ok(GLSL_SPEC_AA_APPLY.startsWith('#include <lights_physical_fragment>'));
-  assert.match(GLSL_SPEC_AA_APPLY, /float strandSpecR = strandSpecAA\(normal, roughnessFactor\);/);
-  assert.match(GLSL_SPEC_AA_APPLY, /material\.roughness = min\(max\(material\.roughness, strandSpecR\), 1\.0\);/);
-  assert.doesNotMatch(GLSL_SPEC_AA_APPLY, /roughnessFactor\s*=/);
-});
-
-test('12D-1b shared injector + RoofMechKit carry spec AA; city lights take filtered BRDF + unfiltered gate roughness', () => {
-  const inj = section(CITY_SRC, 'private injectCityLights(', '\n  }\n');
-  assert.match(inj, /GLSL_SPEC_AA\}\\n\$\{GLSL_CITY_LIGHTS\}/);
-  assert.match(inj, /\.replace\('#include <lights_physical_fragment>', GLSL_SPEC_AA_APPLY\)/);
-  const mech = section(CITY_SRC, 'private createRoofMechKit(', "customProgramCacheKey = () => 'strand-roofmech-v1'");
-  assert.match(mech, /GLSL_SPEC_AA/);
-  assert.match(mech, /GLSL_SPEC_AA_APPLY/);
-  // strandCityLights: BRDF lobe on `rough`, streak / wet gates on `gateRough`.
-  assert.match(CITY_SRC, /vec3 strandCityLights\(vec3 P, vec3 N, vec3 V, vec3 albedo, float rough, float metal, float gateRough\)/);
-  assert.match(CITY_SRC, /float a = max\(rough \* rough, 0\.0025\);/);
-  assert.match(CITY_SRC, /if \(N\.y > 0\.75 && gateRough < /);
-  assert.match(CITY_SRC, /smoothstep\([^;]*gateRough\);/);
-  // Every caller passes strandSpecR (BRDF) + roughnessFactor (gate); none passes the old 6-argument form.
-  const call = /strandCityLights\(vCityWorld, strandNw, strandV, diffuseColor\.rgb, strandSpecR, metalnessFactor, roughnessFactor\)/g;
-  assert.equal((CITY_SRC.match(call) ?? []).length, 2);
-  assert.equal((PROPS_SRC.match(call) ?? []).length, 1);
-  assert.equal((DEST_SRC.match(call) ?? []).length, 1);
-  for (const src of [CITY_SRC, PROPS_SRC, DEST_SRC]) assert.doesNotMatch(src, /diffuseColor\.rgb, roughnessFactor, metalnessFactor\)/);
-  // The oil-slick and wet-clearcoat masks still read the unfiltered roughnessFactor.
-  assert.match(CITY_SRC, /float sSlick = \(1\.0 - smoothstep\(0\.13, 0\.22, roughnessFactor\)\)/);
-  // Never on the view model or enemies.
-  for (const src of [ENEMY_SRC, VM_SRC]) assert.doesNotMatch(src, /strandSpecAA|STRAND_SPECAA_KAPPA/);
-});
-
-test('12D-1b per-material kappa: 0.03 on the mirror-wet ground, default 0.18 elsewhere; cache keys unchanged', () => {
-  for (const [fn, key] of [
-    ['private createRoadMaterial(', 'strand-road-v16'],
-    ['private createWaterMaterial(', 'strand-water-v11'],
-    ['private createHighwayConcreteMaterial(', 'strand-hwconcrete-v12'],
-    ['private createConcreteMaterial(', 'strand-concrete-v14'],
-  ] as const) {
-    const body = section(CITY_SRC, fn, `customProgramCacheKey = () => '${key}'`);
-    assert.match(body, /setSpecAAKappa\(mat, SPEC_AA\.KAPPA_MIRROR\);/, fn);
-  }
-  for (const fn of ['private createBuildingMaterial(', 'private createSteelMaterial(', 'private createCarMaterial(']) {
-    assert.doesNotMatch(section(CITY_SRC, fn, 'customProgramCacheKey'), /setSpecAAKappa/, `${fn} keeps the 0.18 default`);
-  }
-  for (const key of ['strand-building-v18', 'strand-road-v16', 'strand-hwconcrete-v12', 'strand-car-v15-detail', 'strand-roofmech-v1']) {
-    assert.ok(CITY_SRC.includes(`'${key}'`), key);
-  }
-});
 
 test('12D-1b seam root cause: tiled fbm wraps at every octave frequency (u = 1 meets u = 0)', () => {
   const r = rng(0x5eed);
@@ -145,4 +69,77 @@ test('12D-1b road atlas: content periodic over the sampled inset span; region-lo
   const roof = section(TEX_SRC, 'function generateRoofSet(', '\n}\n');
   assert.match(roof, /fbm\(grain, 32, u, v, true\)/);
   assert.match(roof, /fbm\(puddleN, 3, u, v, true\)/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 12D-2 §2.0: the 12D-1b specular AA is reverted (Gate S failed); the seam / texture-tiling fix above stays.
+// ---------------------------------------------------------------------------------------------
+const SPEC_AA_TOKENS = /strandSpecAA|strandSpecR|STRAND_SPECAA_KAPPA|setSpecAAKappa|GLSL_SPEC_AA|SPEC_AA|specAARoughness|gateRough/;
+const CALL6 = /strandCityLights\(vCityWorld, strandNw, strandV, diffuseColor\.rgb, roughnessFactor, metalnessFactor\)/g;
+
+test('12D-2 §2.0 guard: no spec-AA tokens left; the 6-argument city-light call appears 2 / 1 / 1 times', () => {
+  for (const [name, src] of [
+    ['CityBuilder.ts', CITY_SRC],
+    ['CityPropMeshes.ts', PROPS_SRC],
+    ['DestructibleManager.ts', DEST_SRC],
+  ] as const) {
+    assert.doesNotMatch(src, SPEC_AA_TOKENS, name);
+  }
+  assert.equal((CITY_SRC.match(CALL6) ?? []).length, 2);
+  assert.equal((PROPS_SRC.match(CALL6) ?? []).length, 1);
+  assert.equal((DEST_SRC.match(CALL6) ?? []).length, 1);
+});
+
+function mockPbr(): Required<PbrTextureSet> {
+  return { map: new THREE.Texture(), roughnessMap: new THREE.Texture(), normalMap: new THREE.Texture(), emissiveMap: new THREE.Texture() };
+}
+function mockTextures(): ProceduralTextureLibrary {
+  return {
+    facades: mockPbr(),
+    roof: mockPbr(),
+    roads: mockPbr(),
+    machinery: mockPbr(),
+    neonAtlas: new THREE.Texture(),
+    neonAtlasStrips: 8,
+    signAtlas: new THREE.Texture(),
+    tech: mockPbr(),
+    archDetail: mockPbr(),
+    manhole: mockPbr(),
+    plaqueAtlas: new THREE.Texture(),
+    graffitiAtlas: new THREE.Texture(),
+    megaBillboard: new THREE.Texture(),
+    vendingAtlas: new THREE.Texture(),
+    furnishingsAtlas: new THREE.Texture(),
+    glove: mockPbr(),
+    gun: mockPbr(),
+  };
+}
+function compiled(run: (sh: THREE.WebGLProgramParametersWithUniforms) => void): string {
+  const sh = {
+    uniforms: {},
+    vertexShader: THREE.ShaderLib.standard.vertexShader,
+    fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+  } as unknown as THREE.WebGLProgramParametersWithUniforms;
+  run(sh);
+  return sh.fragmentShader;
+}
+
+test('12D-2 §2.0 shader strings: injector, road, building and RoofMechKit carry no spec AA; no kappa defines', () => {
+  const city = new CityBuilder(mockTextures());
+  const priv = city as unknown as Record<string, THREE.MeshStandardMaterial | THREE.InstancedMesh>;
+  const R = {} as THREE.WebGLRenderer;
+  const frags = {
+    injector: compiled((sh) => city.cityLightInjector(sh)),
+    road: compiled((sh) => (priv.roadMat as THREE.MeshStandardMaterial).onBeforeCompile(sh, R)),
+    building: compiled((sh) => (priv.buildingMat as THREE.MeshStandardMaterial).onBeforeCompile(sh, R)),
+    roofMech: compiled((sh) => ((priv.roofMech as THREE.InstancedMesh).material as THREE.MeshStandardMaterial).onBeforeCompile(sh, R)),
+  };
+  for (const [name, fs] of Object.entries(frags)) {
+    assert.doesNotMatch(fs, /strandSpecAA|strandSpecR|STRAND_SPECAA_KAPPA/, name);
+    assert.ok(fs.includes('#include <lights_physical_fragment>'), `${name} keeps lights_physical_fragment`);
+  }
+  for (const key of ['roadMat', 'waterMat', 'hwConcreteMat', 'concreteMat']) {
+    const defs = (priv[key] as THREE.MeshStandardMaterial).defines as Record<string, unknown> | undefined;
+    assert.ok(!defs || !('STRAND_SPECAA_KAPPA' in defs), `${key} has no STRAND_SPECAA_KAPPA define`);
+  }
 });

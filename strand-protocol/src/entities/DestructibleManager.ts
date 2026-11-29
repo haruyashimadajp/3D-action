@@ -86,6 +86,42 @@ export const PROP_SLIDE = { SLIDE_SPEED: 6.5, SPRINT_SPEED: 10.5, RADIUS: 0.38, 
 export const PROP_KICK = { REACH: 1.7, MIN_DOT: 0.35, Y0: -0.2, Y1: 2.0 } as const;
 /** Debris launch speed (m/s) along the impact / slide / kick direction: street vs (small) interior rooms. */
 export const PROP_DEBRIS_SPEED = { STREET_MIN: 3, STREET_MAX: 11, INTERIOR_MIN: 1.5, INTERIOR_MAX: 5 } as const;
+/**
+ * 12D-2 debris scales with the prop: regular chunks × s = clamp(cbrt(8·hx·hy·hz) / REF_M, 1, SCALE_MAX); props with
+ * max half-extent > SLAB_MIN_HALF_M shed their first two chunks as flat slabs sized on the two largest prop extents
+ * (SLAB_FRAC × each, every slab half-extent ≤ SLAB_HALF_MAX_M, profile thickness, NOT × s), launched at SLAB_SPEED ×
+ * (applied to the velocity BEFORE landShard plans the flight), wall-capped at WALL_MARGIN_M + slab half-extent and
+ * kept only where the predicted rest footprint (circle of the half-diagonal + REST_PAD_M: 8 floor probes within FLAT_TOL_M,
+ * 8 wall rays) is clear (else regular size). Prop-scaled regular chunks pass the same check or keep their 11B size.
+ * Total chunk count, DEBRIS.CAP and the dissolve timing are unchanged.
+ */
+export const PROP_DEBRIS_SLAB = {
+  REF_M: 0.55,
+  SCALE_MAX: 1.8,
+  SLAB_MIN_HALF_M: 0.3,
+  SLAB_COUNT: 2,
+  SLAB_FRAC_MIN: 0.45,
+  SLAB_FRAC_MAX: 0.7,
+  SLAB_HALF_MAX_M: 0.3,
+  SLAB_SPEED: 0.6,
+  WALL_MARGIN_M: 0.25,
+  FLAT_TOL_M: 0.02,
+  /** Extra clearance (m) around the predicted rest spot for the pool's real roll-out (prediction error). */
+  REST_PAD_M: 0.3,
+} as const;
+
+/**
+ * 12D-2 audit fix: slabs only for the board / sheet profiles the spec targets (BOXES, BOX_TOWER, BOX_PILE → FLAP,
+ * PALLETS → SPLINTER, DRUMS → RUST). The raw > 0.30 m half-extent rule alone qualified ~95 % of all props (pots,
+ * racks, glass electronics, crockery), which must never drop 0.6 m tiles / sheets / panes.
+ */
+export const PROP_SLAB_PROFILES: readonly PropDebrisProfile[] = ['FLAP', 'SPLINTER', 'RUST'];
+
+/** 12D-2 regular-chunk scale of a prop with half-extents hx, hy, hz (tests). */
+export function propDebrisScale(hx: number, hy: number, hz: number): number {
+  const s = Math.cbrt(8 * hx * hy * hz) / PROP_DEBRIS_SLAB.REF_M;
+  return Math.min(PROP_DEBRIS_SLAB.SCALE_MAX, Math.max(1, s));
+}
 
 /**
  * Debris look of a breaking prop: FLAP = flat damp corrugated cardboard; POT = terracotta shards + dark-green leaves;
@@ -467,6 +503,12 @@ let _seed = 0x51ab3c7;
 function rand(): number {
   _seed = (Math.imul(_seed, 1664525) + 1013904223) >>> 0;
   return _seed / 4294967296;
+}
+/** 12D-2: slab-size jitter has its own stream, so the regular chunks keep exactly their 11B `rand()` trajectories. */
+let _slabSeed = 0x2f6b1d93;
+function slabRand(): number {
+  _slabSeed = (Math.imul(_slabSeed, 1664525) + 1013904223) >>> 0;
+  return _slabSeed / 4294967296;
 }
 /**
  * Restores `orig[i]` into instance `slot` of `arr` only while that slot still holds the zero matrix (a slot rewritten
@@ -870,7 +912,7 @@ export class DestructibleManager implements ProjectileBreakables {
         vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
         vec3 strandV = normalize(cameraPosition - vCityWorld);
         #ifndef STRAND_LITE
-        outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
+        outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
         #endif
         float gFres = pow(1.0 - clamp(abs(dot(strandNw, strandV)), 0.0, 1.0), 3.0);
         float gAlpha = mix(vGPane.z, 0.65, gFres);
@@ -1804,6 +1846,13 @@ export class DestructibleManager implements ProjectileBreakables {
     const profile = this.pProfile[i];
     const tint = this.pTint[i];
     const debris = this.effects.debris;
+    // 12D-2 prop-scaled chunks + up to two flat slabs on the two largest prop extents (ea ≥ eb).
+    const S = PROP_DEBRIS_SLAB;
+    const sc = propDebrisScale(hx, hy, hz);
+    const slabs = Math.max(hx, hy, hz) > S.SLAB_MIN_HALF_M && PROP_SLAB_PROFILES.includes(PROFILE_NAMES[profile]) ? S.SLAB_COUNT : 0;
+    const e1 = 2 * hx, e2 = 2 * hy, e3 = 2 * hz;
+    const ea = Math.max(e1, e2, e3);
+    const eb = e1 + e2 + e3 - ea - Math.min(e1, e2, e3);
     for (let k = 0; k < n; k++) {
       const px = cx + (rand() * 2 - 1) * hx * 0.8;
       const py = Math.max(fl + 0.03, cy + (rand() * 2 - 1) * hy * 0.8);
@@ -1821,11 +1870,73 @@ export class DestructibleManager implements ProjectileBreakables {
       const vx = dx * sp - dz * lat + (px - cx) * 1.2;
       const vz = dz * sp + dx * lat + (pz - cz) * 1.2;
       const vy = interior ? 0.5 + rand() * 1.8 : 1.0 + rand() * 3.0;
-      _lv.set(vx, vy, vz);
-      const floor = this.landShard(px, py, pz, fl, true, PROP_WALL_IGNORE);
+      const slab = k < slabs;
+      let la = 0;
+      let lb = 0;
+      let floor: number;
+      if (slab) {
+        // Heavy slab: slower launch, applied BEFORE landShard plans the flight from _lv.
+        _lv.set(vx * S.SLAB_SPEED, vy * S.SLAB_SPEED, vz * S.SLAB_SPEED);
+        la = Math.min(ea * (S.SLAB_FRAC_MIN + slabRand() * (S.SLAB_FRAC_MAX - S.SLAB_FRAC_MIN)), 2 * S.SLAB_HALF_MAX_M);
+        lb = Math.min(eb * (S.SLAB_FRAC_MIN + slabRand() * (S.SLAB_FRAC_MAX - S.SLAB_FRAC_MIN)), 2 * S.SLAB_HALF_MAX_M);
+        floor = this.landShard(px, py, pz, fl, true, PROP_WALL_IGNORE, S.WALL_MARGIN_M + Math.hypot(la, lb) * 0.5);
+      } else {
+        _lv.set(vx, vy, vz);
+        // 12D-2 audit fix: the wall cap grows with the chunk scale (sc = 1 → the 11B 0.25 m margin, bit-identical).
+        floor = this.landShard(px, py, pz, fl, true, PROP_WALL_IGNORE, S.WALL_MARGIN_M * sc);
+      }
       chunkStyle(profile, tint, k);
-      debris.spawn(px, py, pz, _lv.x, _lv.y, _lv.z, _chunk.sx, _chunk.sy, _chunk.sz, _chunk.color, _chunk.glass, floor, -1, _chunk.glow, _chunk.surface);
+      let sx = _chunk.sx * sc;
+      let sy = _chunk.sy * sc;
+      let sz = _chunk.sz * sc;
+      if (slab && this.slabRestClear(px, py, pz, floor, Math.hypot(la, lb) * 0.5)) {
+        sx = la;
+        sy = Math.min(_chunk.sx, _chunk.sy, _chunk.sz); // profile thickness (not × s)
+        sz = lb;
+      } else if (sc > 1.05 && !this.slabRestClear(px, py, pz, floor, Math.hypot(sx, sy, sz) * 0.5)) {
+        // 12D-2 audit fix: a prop-scaled chunk whose rest footprint touches a wall or spans a step / ramp keeps its 11B size.
+        sx = _chunk.sx;
+        sy = _chunk.sy;
+        sz = _chunk.sz;
+      }
+      debris.spawn(px, py, pz, _lv.x, _lv.y, _lv.z, sx, sy, sz, _chunk.color, _chunk.glass, floor, -1, _chunk.glow, _chunk.surface);
     }
+  }
+
+  /**
+   * 12D-2: may a slab of half-diagonal `r` rest at the spot predicted from the planned `_lv` (landShard's flight +
+   * skate model)? The pool settles it at a random yaw, so the footprint is the circle of radius r (+ REST_PAD_M for
+   * the real roll-out): 8 floor probes on that circle must agree within FLAT_TOL_M (no curb / step overhang, no
+   * drop) and 8 horizontal rays just above the floor must find no wall inside it. Else the caller keeps the regular
+   * chunk size (prop-scaled regular chunks use the same test). Spawn-time only (≤ 16 rays per slab / scaled chunk),
+   * module scratch only.
+   */
+  private slabRestClear(px: number, py: number, pz: number, floor: number, r: number): boolean {
+    if (!this.physics) return true;
+    const vx = _lv.x, vy = _lv.y, vz = _lv.z;
+    const hs = Math.sqrt(vx * vx + vz * vz);
+    const t = (vy + Math.sqrt(vy * vy + 44 * Math.max(0, py - floor))) / 22;
+    const rest = hs > 1e-3 ? hs * (t + skateFactor(vy, py - floor)) : 0;
+    const rx = hs > 1e-3 ? px + (vx / hs) * rest : px;
+    const rz = hs > 1e-3 ? pz + (vz / hs) * rest : pz;
+    const R = r + PROP_DEBRIS_SLAB.REST_PAD_M;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let c = 0; c < 8; c++) {
+      const a = (c * Math.PI) / 4;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      _sb.set(rx + ca * R, Math.max(py, floor + 0.05) + 0.3, rz + sa * R);
+      this.physics.raycast(_sb, DOWN, 80, _ray, PROP_FLOOR_IGNORE);
+      if (!_ray.hit) return false;
+      lo = Math.min(lo, _ray.point.y);
+      hi = Math.max(hi, _ray.point.y);
+      if (hi - lo > PROP_DEBRIS_SLAB.FLAT_TOL_M) return false;
+      _sa.set(rx, floor + 0.06, rz);
+      _v.set(ca, 0, sa);
+      this.physics.raycast(_sa, _v, R, _ray, PROP_WALL_IGNORE);
+      if (_ray.hit) return false;
+    }
+    return true;
   }
 
   // ===============================================================================================
@@ -1891,7 +2002,7 @@ export class DestructibleManager implements ProjectileBreakables {
    * so their wall cap covers the post-landing skate (skateFactor) too, and one more probe at the predicted rest spot
    * pulls them back onto the landing surface if the skate would carry them off a ledge / into a raised face.
    */
-  private landShard(px: number, py: number, pz: number, fy0: number, skate: boolean, wallIgnore: ReadonlySet<ColliderKind> = SLAB_PROBE_IGNORE): number {
+  private landShard(px: number, py: number, pz: number, fy0: number, skate: boolean, wallIgnore: ReadonlySet<ColliderKind> = SLAB_PROBE_IGNORE, wallMargin = 0.25): number {
     let vx = _lv.x;
     const vy = _lv.y;
     let vz = _lv.z;
@@ -1903,8 +2014,9 @@ export class DestructibleManager implements ProjectileBreakables {
       _sa.set(px, py, pz);
       _v.set(vx / hsp, 0, vz / hsp);
       this.physics.raycast(_sa, _v, total + 0.3, _ray, wallIgnore);
-      if (_ray.hit && _ray.distance - 0.25 < total) {
-        const k = Math.max(0, _ray.distance - 0.25) / Math.max(total, 1e-3);
+      // 12D-2: slabs pass 0.25 + their half-extent (a 0.6 m slab never rests half inside a wall).
+      if (_ray.hit && _ray.distance - wallMargin < total) {
+        const k = Math.max(0, _ray.distance - wallMargin) / Math.max(total, 1e-3);
         vx *= k;
         vz *= k;
         reach *= k;

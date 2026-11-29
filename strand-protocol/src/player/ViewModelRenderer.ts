@@ -97,7 +97,7 @@ export function stepWetAmount(current: number, indoor: boolean, realDt: number):
 }
 
 /** 12B-3: MK-IV empty magazine — the ammo bar holds a visible stub (fraction) instead of collapsing to 0. */
-export const PISTOL_EMPTY_BAR_STUB = 0.22;
+export const PISTOL_EMPTY_BAR_STUB = 0.28;
 /** 12B-3: MK-IV ammo-bar colour thresholds (magazine fraction): amber at or below 30 %, crimson at or below 15 %. */
 export const PISTOL_BAR_AMBER_FRAC = 0.3;
 export const PISTOL_BAR_CRIMSON_FRAC = 0.15;

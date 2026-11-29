@@ -398,30 +398,34 @@
       @keyframes vzhitB { 0% { opacity: 1; } 100% { opacity: 0; } }
       /* 12C-5 heading tape (top centre, always on): static frame + caret, the strip is translated per 0.5 deg. */
       #vz-heading {
-        position: absolute; left: 50%; top: 12px; width: 440px; height: 30px;
+        position: absolute; left: 50%; top: 12px; width: 440px; height: 34px;
         transform: translateX(-50%) rotateX(-10deg); transform-origin: 50% 0;
       }
       .vz-tape-window {
-        position: relative; overflow: hidden; width: 440px; height: 22px;
+        position: relative; overflow: hidden; width: 440px; height: 26px;
+        /* 12D-2 static glass behind the strip for legibility over bright sky. */
+        background: var(--vz-glass), var(--vz-scan);
         mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
         -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
       }
       #vz-tape {
-        position: absolute; left: 0; top: 0; width: 2160px; height: 22px;
+        position: absolute; left: 0; top: 0; width: 2160px; height: 26px;
         will-change: transform; transform: translate3d(-140px, 0, 0);
       }
       .vz-tick { position: absolute; bottom: 0; width: 1px; height: 6px; background: var(--vz-dim); }
-      .vz-tick.maj { height: 10px; background: var(--vz-core); }
+      .vz-tick.maj { height: 12px; width: 2px; margin-left: -0.5px; background: var(--vz-core); }
       .vz-tick b {
         position: absolute; left: 0.5px; bottom: calc(100% + 1px); transform: translateX(-50%);
         font-size: 9px; line-height: 1; font-weight: 700; letter-spacing: 0.06em; white-space: nowrap; color: var(--vz-core);
       }
-      .vz-tick b.n { font-size: 8px; font-weight: 400; color: var(--vz-dim); }
+      /* 12D-2 legible cardinals: 12 px bold, brightest visor tone + glow, centred on the 2 px major tick. */
+      .vz-tick.maj b { left: 1px; font-size: 12px; font-weight: 700; color: var(--vz-hi); text-shadow: var(--vz-glow); }
+      .vz-tick b.n { font-size: 9px; font-weight: 400; color: var(--vz-core); opacity: 0.85; }
       .vz-caret {
         position: absolute; left: 50%; top: 27px; width: 0; height: 0; margin-left: -6px;
         border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid var(--vz-hi);
       }
-      .vz-tape-frame { position: absolute; left: 0; top: 0; width: 440px; height: 30px; overflow: visible; }
+      .vz-tape-frame { position: absolute; left: 0; top: 0; width: 440px; height: 34px; overflow: visible; }
       .vz-tape-frame path { fill: none; stroke: var(--vz-line); stroke-width: 1; vector-effect: non-scaling-stroke; }
       /* 12C-6 static visor rim (replaces the 5B-5 .visor scales): never toggled, never transformed. */
       #vz-frame { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
@@ -846,8 +850,8 @@
       <div id="vz-heading">
         <div class="vz-tape-window"><div id="vz-tape"></div></div>
         <div class="vz-caret"></div>
-        <svg class="vz-tape-frame" viewBox="0 0 440 30" aria-hidden="true">
-          <path d="M 0.5 -2 V 23 Q 220 31 439.5 23 V -2 M 0.5 -2.5 H 30 M 439.5 -2.5 H 410" />
+        <svg class="vz-tape-frame" viewBox="0 0 440 34" aria-hidden="true">
+          <path d="M 0.5 -2 V 27 Q 220 27 439.5 27 V -2 M 0.5 -2.5 H 30 M 439.5 -2.5 H 410" />
         </svg>
       </div>
       <!-- 12C-2 corner pods (static tilt) > contextual slides. -->

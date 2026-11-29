@@ -537,7 +537,7 @@ const GLSL_PROP_LIGHTS_AND_GUARD = /* glsl */ `
     if (strandCamD2 < 784.0) {
       vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
       vec3 strandV = strandToCam * inversesqrt(max(strandCamD2, 1e-6));
-      outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
+      outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
     }
     float strandPG = floor(vPart + 0.5);
     if (strandPG != 3.0 && strandPG != 5.0 && strandPG != 8.0) {

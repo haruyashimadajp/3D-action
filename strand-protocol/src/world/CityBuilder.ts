@@ -1062,53 +1062,6 @@ export function lightningAt(t: number, out?: LightningSample): LightningSample {
 const MAX_LIGHTS = RENDER.CITY_LIGHTS_MAX;
 const CORNERS_4: ReadonlyArray<readonly [number, number]> = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
 
-/**
- * 12D-1b geometric specular anti-aliasing (Kaplanyan–Hoffman / Tokuyoshi, Filament form). three r187 widens
- * roughness by `geometryRoughness` of the NON-perturbed normal only; normal-map variance (metal facades, steel, car
- * paint, props, wet asphalt) is the dominant shimmer source. The screen-space variance of the FINAL normal widens the
- * BRDF lobe only — `roughnessFactor` itself stays untouched (it is reused as the wet / streak / oil-slick mask).
- * `STRAND_SPECAA_KAPPA` is a per-material define (`setSpecAAKappa`): 0.18 default (facades, steel, cars, props),
- * 0.03 for the mirror-wet ground (road + puddles, puddled concrete, expressway concrete, canal water).
- */
-export const SPEC_AA = { SIGMA2: 0.25, KAPPA: 0.18, KAPPA_MIRROR: 0.03 } as const;
-
-/** TS port of `strandSpecAA` (tests): `sumSqDeriv` = |dFdx(n)|² + |dFdy(n)|² of the final view-space normal. */
-export function specAARoughness(r: number, sumSqDeriv: number, kappa: number): number {
-  const variance = SPEC_AA.SIGMA2 * sumSqDeriv;
-  const kernel = Math.min(2 * variance, kappa);
-  const a = r * r;
-  return Math.sqrt(Math.sqrt(clamp(a * a + kernel, 0, 1)));
-}
-
-/** Per-material spec-AA kernel cap (a material define → part of three's program cache key, no key-string bump). */
-export function setSpecAAKappa(mat: THREE.Material, kappa: number): void {
-  const m = mat as THREE.Material & { defines?: Record<string, string> };
-  m.defines = { ...(m.defines ?? {}), STRAND_SPECAA_KAPPA: kappa.toFixed(3) };
-}
-
-export const GLSL_SPEC_AA = /* glsl */ `
-  #ifndef STRAND_SPECAA_KAPPA
-  #define STRAND_SPECAA_KAPPA ${SPEC_AA.KAPPA.toFixed(3)}
-  #endif
-  float strandSpecAA(vec3 n, float r) {
-    vec3 du = dFdx(n);
-    vec3 dv = dFdy(n);
-    float variance = ${SPEC_AA.SIGMA2.toFixed(2)} * (dot(du, du) + dot(dv, dv));
-    float kernel = min(2.0 * variance, STRAND_SPECAA_KAPPA);
-    float a = r * r;
-    return sqrt(sqrt(clamp(a * a + kernel, 0.0, 1.0)));
-  }
-`;
-
-/**
- * Replaces `#include <lights_physical_fragment>`: by then the normal is final (normal maps, ripples and every custom
- * perturbation done) and so is `roughnessFactor` (several kits re-assign it inside emissivemap_fragment, AFTER the
- * normal maps). Main scope → uniform control flow for the derivatives. Only the BRDF lobe widens.
- */
-export const GLSL_SPEC_AA_APPLY = /* glsl */ `#include <lights_physical_fragment>
-  float strandSpecR = strandSpecAA(normal, roughnessFactor);
-  material.roughness = min(max(material.roughness, strandSpecR), 1.0);`;
-
 /** Analytic GGX reflections of the nearest city lights (wet streets, puddles, canal water). */
 const GLSL_CITY_LIGHTS = /* glsl */ `
   uniform vec3 uCityLightPos[${MAX_LIGHTS}];
@@ -1118,8 +1071,7 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
   uniform float uHeightFog;
   varying vec3 vCityWorld;
   varying vec3 vCityWorldN;
-  // 12D-1b: rough = spec-AA-filtered BRDF roughness (strandSpecR); gateRough = unfiltered roughnessFactor (wet gates).
-  vec3 strandCityLights(vec3 P, vec3 N, vec3 V, vec3 albedo, float rough, float metal, float gateRough) {
+  vec3 strandCityLights(vec3 P, vec3 N, vec3 V, vec3 albedo, float rough, float metal) {
     const float R2 = ${(RENDER.CITY_LIGHT_RANGE_M * RENDER.CITY_LIGHT_RANGE_M).toFixed(1)};
     vec3 acc = vec3(0.0);
     float a = max(rough * rough, 0.0025);
@@ -1146,7 +1098,7 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
       // 7B-1: wet horizontal surfaces (street, puddles, canal) add an anisotropic GGX lobe stretched along the
       // horizontal view direction — lights smear into long vertical streaks toward the camera, and the rain
       // ripple normals make them waver.
-      if (N.y > 0.75 && gateRough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}) {
+      if (N.y > 0.75 && rough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}) {
         vec3 Ta = vec3(V.x, 0.0, V.z);
         Ta = normalize(Ta + vec3(1e-4, 0.0, 0.0));
         vec3 Ba = normalize(cross(N, Ta));
@@ -1157,7 +1109,7 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
         float bh = dot(Hh, Ba);
         float dA = th * th / (ax * ax) + bh * bh / (ay * ay) + NdH * NdH;
         float Da = min(1.0 / (3.14159 * ax * ay * dA * dA), 60.0);
-        float wet = 1.0 - smoothstep(${(RENDER.STREAK_MAX_ROUGHNESS * 0.65).toFixed(3)}, ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}, gateRough);
+        float wet = 1.0 - smoothstep(${(RENDER.STREAK_MAX_ROUGHNESS * 0.65).toFixed(3)}, ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}, rough);
         spec += F * Da * Vis * wet * ${RENDER.STREAK_GAIN.toFixed(2)} * uStreakGain;
       }
       vec3 diff = albedo * (1.0 - metal) * 0.31831;
@@ -1171,7 +1123,7 @@ const GLSL_CITY_LIGHTS_APPLY = /* glsl */ `
   {
     vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
     vec3 strandV = normalize(cameraPosition - vCityWorld);
-    outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
+    outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
   }
   #include <opaque_fragment>
 `;
@@ -1365,6 +1317,29 @@ export const SIGN_MARGIN_M = 0.35;
 export const SIGN_THICK_M = 0.1;
 /** 10B-2 dominant hue of each Mega-Billboard atlas cell (street light + mist tint). */
 export const AD_HUES: readonly number[] = [0x38f8ff, 0xd040ff, 0xc8ff2e, 0xff5a8a, 0xff1f3d, 0x19e6e6, 0xffa21f, 0x2f7bff];
+
+/**
+ * 12D-2 Mega-Billboard saturation-weighted luminance soft-knee (linear, pre-tonemap): luma above K is compressed
+ * towards the asymptote M (C¹ at K, < M for every finite input), weighted by smoothstep(SAT_LO, SAT_HI, saturation)
+ * of the un-kneed colour, so the saturated lime / yellow ads (L ≈ 0.9–1.7 after the 1.15–1.55 HDR boost) stop
+ * clipping into a bloom blob while white / grey title glyphs (sat ≈ 0) and the darker red / magenta / blue ads
+ * (L below K) are left alone. Hue-preserving (the whole colour scales by one factor).
+ */
+export const MEGA_KNEE_K = 0.8;
+export const MEGA_KNEE_M = 1.3;
+export const MEGA_KNEE_SAT_LO = 0.15;
+export const MEGA_KNEE_SAT_HI = 0.5;
+/** TS port of the plain luma knee (tests): compressed luma for input luma `l`. */
+export function megaKneeLuma(l: number, k: number = MEGA_KNEE_K, m: number = MEGA_KNEE_M): number {
+  return l > k ? k + (l - k) / (1 + (l - k) / (m - k)) : l;
+}
+/** TS port of the shader (tests): colour scale factor for luma `l` and saturation `sat` of the un-kneed colour. */
+export function megaKneeFactor(l: number, sat: number, k: number = MEGA_KNEE_K, m: number = MEGA_KNEE_M): number {
+  if (l <= k) return 1;
+  const x = Math.min(1, Math.max(0, (sat - MEGA_KNEE_SAT_LO) / (MEGA_KNEE_SAT_HI - MEGA_KNEE_SAT_LO)));
+  const w = x * x * (3 - 2 * x);
+  return 1 + (megaKneeLuma(l, k, m) / l - 1) * w;
+}
 
 /** 10B-2 Mega-Billboard placement record (tests: zero floating, zero overlap). */
 export interface MegaBillboardRecord {
@@ -1723,8 +1698,7 @@ export class CityBuilder {
         #endif`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${GLSL_SPEC_AA}\n${GLSL_CITY_LIGHTS}`)
-      .replace('#include <lights_physical_fragment>', GLSL_SPEC_AA_APPLY)
+      .replace('#include <common>', `#include <common>\n${GLSL_CITY_LIGHTS}`)
       .replace('#include <opaque_fragment>', apply)
       .replace('#include <fog_fragment>', `#include <fog_fragment>\n${GLSL_HEIGHT_FOG}`);
   }
@@ -1853,7 +1827,7 @@ export class CityBuilder {
         vec3 strandNw = transformNormalByInverseViewMatrix(normal, viewMatrix);
         vec3 strandV = normalize(cameraPosition - vCityWorld);
         if (uWallLights > 0.5 && vStrandY < ${CS.WALL_LIGHT_MAX_Y.toFixed(1)}) {
-          outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, strandSpecR, metalnessFactor, roughnessFactor);
+          outgoingLight += strandCityLights(vCityWorld, strandNw, strandV, diffuseColor.rgb, roughnessFactor, metalnessFactor);
         }
         float side = 1.0 - vTop;
         // 6A-1: dark glass mirrors the violet night-sky glow at grazing angles (Fresnel), never at normal incidence.
@@ -2189,8 +2163,6 @@ export class CityBuilder {
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${GLSL_PUDDLE_RIPPLES}`);
       injectVertexAo(shader);
     };
-    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (puddled sidewalk / plaza / rooftop concrete).
-    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-concrete-v14';
     return mat;
   }
@@ -2394,8 +2366,6 @@ export class CityBuilder {
             reflectedLight.directSpecular *= mix(vec3(1.0), sFilm * 1.7, sK);
           }`);
     };
-    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (road asphalt + gutter puddles).
-    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-road-v16';
     return mat;
   }
@@ -2429,8 +2399,6 @@ export class CityBuilder {
             normal = normalize(mat3(viewMatrix) * nW);
           }`);
     };
-    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (canal water).
-    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-water-v11';
     return mat;
   }
@@ -2448,8 +2416,6 @@ export class CityBuilder {
       this.injectCityLights(shader);
       injectVertexAo(shader);
     };
-    // 12D-1b: low spec-AA kernel cap keeps the mirror-wet reflections (expressway concrete).
-    setSpecAAKappa(mat, SPEC_AA.KAPPA_MIRROR);
     mat.customProgramCacheKey = () => 'strand-hwconcrete-v12';
     return mat;
   }
@@ -3175,9 +3141,7 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
           '#include <begin_vertex>\nvMechDuct = aInstVar;\nif (abs(aPart - aInstVar) > 0.5) transformed = vec3(0.0);',
         );
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', `#include <common>\nvarying float vMechDuct;\n${GLSL_SPEC_AA}`)
-        // 12D-1b: this hook replaces the machinery material's own (no city-light injector) → spec AA added explicitly.
-        .replace('#include <lights_physical_fragment>', GLSL_SPEC_AA_APPLY)
+        .replace('#include <common>', '#include <common>\nvarying float vMechDuct;')
         .replace('#include <map_fragment>', `#include <map_fragment>\nif (vMechDuct > 0.5) diffuseColor.rgb = ${dv};`)
         .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nif (vMechDuct > 0.5) roughnessFactor = 0.30;')
         .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nif (vMechDuct > 0.5) metalnessFactor = 0.90;')
@@ -3945,6 +3909,10 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
       fragmentShader: /* glsl */ `
         uniform float uTime; uniform sampler2D uAtlas; uniform float uBoost; uniform float uFogDensity;
         varying vec2 vLocal; varying vec4 vRect; varying vec4 vMega; varying float vDist; varying vec3 vWorld;
+        #define MEGA_KNEE_K ${MEGA_KNEE_K.toFixed(3)}
+        #define MEGA_KNEE_M ${MEGA_KNEE_M.toFixed(3)}
+        #define MEGA_KNEE_SAT_LO ${MEGA_KNEE_SAT_LO.toFixed(3)}
+        #define MEGA_KNEE_SAT_HI ${MEGA_KNEE_SAT_HI.toFixed(3)}
         #include <fog_pars_fragment>
         void main() {
           vec2 l = vLocal;
@@ -3970,6 +3938,15 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
           float sweep = fract(vLocal.y * 0.55 + vLocal.x * 0.25 - uTime * 0.09 + vMega.y);
           float shimmer = smoothstep(0.0, 0.05, sweep) * (1.0 - smoothstep(0.05, 0.12, sweep)) * 0.22;
           vec3 c = t * vMega.x * uBoost * scan * rain + t * shimmer;
+          // 12D-2 saturation-weighted luminance soft-knee (hue-preserving; white title glyphs are left alone).
+          float mx = max(c.r, max(c.g, c.b));
+          float mn = min(c.r, min(c.g, c.b));
+          float sat = (mx - mn) / max(mx, 1e-4);
+          float L = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          if (L > MEGA_KNEE_K) {
+            float Lc = MEGA_KNEE_K + (L - MEGA_KNEE_K) / (1.0 + (L - MEGA_KNEE_K) / (MEGA_KNEE_M - MEGA_KNEE_K));
+            c *= mix(1.0, Lc / L, smoothstep(MEGA_KNEE_SAT_LO, MEGA_KNEE_SAT_HI, sat));
+          }
           gl_FragColor = vec4(c, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
