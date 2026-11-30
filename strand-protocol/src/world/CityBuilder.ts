@@ -1098,7 +1098,8 @@ const GLSL_CITY_LIGHTS = /* glsl */ `
       // 7B-1: wet horizontal surfaces (street, puddles, canal) add an anisotropic GGX lobe stretched along the
       // horizontal view direction — lights smear into long vertical streaks toward the camera, and the rain
       // ripple normals make them waver.
-      if (N.y > 0.75 && rough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)}) {
+      // 12E-1a: uStreakGain > 0 lets the profile wetStreakOff toggle skip this lobe (uniform branch, gain 1 = identical).
+      if (N.y > 0.75 && rough < ${RENDER.STREAK_MAX_ROUGHNESS.toFixed(2)} && uStreakGain > 0.0) {
         vec3 Ta = vec3(V.x, 0.0, V.z);
         Ta = normalize(Ta + vec3(1e-4, 0.0, 0.0));
         vec3 Ba = normalize(cross(N, Ta));
@@ -1501,6 +1502,8 @@ export class CityBuilder {
   private readonly lampCones: THREE.InstancedMesh;
   /** 7B-1 / 7B-2 A/B switches (1 = on; verification only). */
   readonly fxDebug = { streak: { value: 1 }, heightFog: { value: 1 } };
+  /** 12E-1a profile debug cap (`?bench=1&profile=1` only): true → uCityLightCount 0 after the nearest-N selection. */
+  debugCityLightsOff = false;
   /** 7B-4 cable bundle midpoints (verification / camera framing). */
   readonly cableDebug: Array<{ x: number; y: number; z: number; axis: Axis }> = [];
   private readonly signals: THREE.InstancedMesh;
@@ -1715,6 +1718,23 @@ export class CityBuilder {
       else delete defs.STRAND_LITE;
       this.buildingMat.needsUpdate = true;
     }
+  }
+
+  /**
+   * 12E-1a profile debug hook (`?bench=1&profile=1` only): STRAND_LITE on the building material alone, which gates
+   * only the interior parallax there. Changes defines → the caller warms up after applying and after reverting.
+   */
+  debugBuildingLite(on: boolean): void {
+    const defs = this.buildingMat.defines as Record<string, string>;
+    if (on === 'STRAND_LITE' in defs) return;
+    if (on) defs.STRAND_LITE = '';
+    else delete defs.STRAND_LITE;
+    this.buildingMat.needsUpdate = true;
+  }
+
+  /** 12E-1a: whether the building material currently compiles with STRAND_LITE. */
+  get debugBuildingLiteOn(): boolean {
+    return 'STRAND_LITE' in (this.buildingMat.defines as Record<string, string>);
   }
 
   /** 12A-2 lowLatency mode drops the Mega-Billboard road ribbons (uniform toggle, no shader recompile). */
@@ -9563,7 +9583,7 @@ vec2 strandSteelTriUv(vec3 p, vec3 n) {
       posU[k].set(this.lightPos[best * 3], this.lightPos[best * 3 + 1], this.lightPos[best * 3 + 2]);
       colU[k].set(this.lightCol[best * 3], this.lightCol[best * 3 + 1], this.lightCol[best * 3 + 2]);
     }
-    this.uCityLightCount.value = take;
+    this.uCityLightCount.value = this.debugCityLightsOff ? 0 : take;
 
     // 12A-2 nearest-8 Mega-Billboards within 90 m (same allocation-free partial selection).
     const mn = this.megaCount;

@@ -235,6 +235,8 @@ test('12D-1a bench JSON schema: keys, types, programsDelta, commit fallback (no 
     env: {
       userAgent: 'ua', gpuRenderer: 'masked', gpuVendor: 'masked', canvasW: 640, canvasH: 360, dpr: 1,
       quality: 'HIGH', lowLatency: false, msaaSamples: 2, commit: 'dev',
+      // 12E-1a schema v2 env fields.
+      uncapped: false, idleRafMs: 16.67, refreshMs: 16.67, refreshMsRaw: 16.6, refreshHz: 60, vrrSuspect: false, budgetMs: 16.67,
     },
     sectors,
     totalS: 95,

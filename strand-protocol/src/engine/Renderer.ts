@@ -589,6 +589,9 @@ export class Renderer {
   readonly composer: EffectComposer;
   readonly bloomPass: UnrealBloomPass;
   readonly postFxPass: ShaderPass;
+  /** 12E-1a profile: pass references (`.enabled` toggles under `?bench=1&profile=1` only). */
+  readonly viewModelPass: Pass;
+  readonly hdrSanitizePass: ShaderPass;
   readonly moonLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
   /** Scene fog (FogExp2); colour re-tinted per sector by setSectorAtmosphere (12A-4). */
@@ -632,6 +635,10 @@ export class Renderer {
    * so the normal render path is a single null check).
    */
   gpuTimer: { begin(): void; end(): void } | null = null;
+  /** 12E-1a render scale (DPR multiplier). Always 1 in normal play; `?bench=1&scale=` / the profile's scale75 only. */
+  private scale = 1;
+  /** 12E-1a profile-only MSAA override for the composer targets (null = the quality / lowLatency rule). */
+  private msaaOverride: number | null = null;
   /** 12D-1a single-flight program warm-up (concurrent callers share the in-flight promise). */
   private readonly warmUpOnce = singleFlight(() => this.runWarmUp());
 
@@ -713,10 +720,12 @@ export class Renderer {
     const mainPass = new RenderPass(this.scene, this.camera);
     this.composer.addPass(mainPass);
 
-    this.composer.addPass(new ViewModelPass(this.viewModelScene, this.viewModelCamera));
+    this.viewModelPass = new ViewModelPass(this.viewModelScene, this.viewModelCamera);
+    this.composer.addPass(this.viewModelPass);
 
     // Guard against NaN / Inf before the bloom blur chain (prevents black-square artifacts).
-    this.composer.addPass(new ShaderPass(HdrSanitizeShader));
+    this.hdrSanitizePass = new ShaderPass(HdrSanitizeShader);
+    this.composer.addPass(this.hdrSanitizePass);
 
     // 10A-1: Half-resolution UnrealBloomPass (~75% lower GPU fill cost, identical soft glow).
     this.bloomPass = new UnrealBloomPass(
@@ -885,7 +894,7 @@ export class Renderer {
   //                  MEDIUM (DPR 1.0, MSAA 0 + half-res Bloom) / LOW (DPR 1.0, MSAA 0, lite PostFX)
   // -------------------------------------------------------------------------------------------
   private syncComposerSamples(): void {
-    const samples = !this.lowLatency && this.quality === 'HIGH' ? RENDER.MSAA_SAMPLES : RENDER.MSAA_SAMPLES_LOW_LATENCY;
+    const samples = this.msaaOverride ?? (!this.lowLatency && this.quality === 'HIGH' ? RENDER.MSAA_SAMPLES : RENDER.MSAA_SAMPLES_LOW_LATENCY);
     for (const rt of [this.composer.renderTarget1, this.composer.renderTarget2]) {
       if (rt.samples === samples) continue;
       rt.samples = samples;
@@ -923,6 +932,30 @@ export class Renderer {
   setSharpen(on: boolean): void {
     this.sharpenOn = on;
     (this.postFxPass.material as THREE.ShaderMaterial).uniforms.uSharpen.value = on ? RENDER.RCAS_SHARPEN : 0;
+  }
+
+  /**
+   * 12E-1a debug hook (`?bench=1&profile=1` only): composer MSAA override through the normal samples + dispose route
+   * (never setQuality, which would also flip bloom / LITE). null restores the quality / lowLatency rule.
+   */
+  get debugMsaa(): number | null {
+    return this.msaaOverride;
+  }
+
+  set debugMsaa(samples: number | null) {
+    this.msaaOverride = samples;
+    this.syncComposerSamples();
+  }
+
+  /** 12E-1a render scale (DPR multiplier, via resize()). Normal play never changes it from 1. */
+  get renderScale(): number {
+    return this.scale;
+  }
+
+  set renderScale(s: number) {
+    if (s === this.scale) return;
+    this.scale = s;
+    this.resize();
   }
 
   get sharpenEnabled(): boolean {
@@ -1016,7 +1049,8 @@ export class Renderer {
     const h = window.innerHeight;
     this.width = w;
     this.height = h;
-    const dpr = computeEffectiveDpr(w, h, window.devicePixelRatio || 1, this.quality, this.lowLatency);
+    const baseDpr = computeEffectiveDpr(w, h, window.devicePixelRatio || 1, this.quality, this.lowLatency);
+    const dpr = this.scale === 1 ? baseDpr : Math.max(0.5, baseDpr * this.scale);
     this.renderer.setPixelRatio(dpr);
     this.composer.setPixelRatio(dpr);
     this.renderer.setSize(w, h);

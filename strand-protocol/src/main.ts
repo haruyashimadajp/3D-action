@@ -76,15 +76,36 @@ import {
   BENCH_SCHEMA,
   BENCH_SECTORS,
   BENCH_SETTLE_S,
+  FrameProbe,
   FrameRecorder,
   GpuTimer,
+  applyRunRefresh,
   benchCommit,
+  benchRenderScale,
   gpuStrings,
+  benchBudgetMs,
+  isUncapped,
+  measureIdleRaf,
+  refreshStats,
   sectorResult,
   showBenchPanel,
+  type BenchEnv,
   type BenchResult,
   type BenchSectorResult,
+  type RefreshStats,
 } from './engine/Bench';
+import {
+  PROFILE_BOSS_DIST_M,
+  PROFILE_BOSS_FX_EVERY_S,
+  PROFILE_NO_TIMER,
+  PROFILE_P2_PITCH,
+  PROFILE_VIEW_SECTOR,
+  ProfileRunner,
+  showProfilePanel,
+  type ProfileResult,
+  type ProfileViewId,
+} from './engine/Profile';
+import { VALKYRIE_BEHAVIOUR } from './config/enemies';
 import { getProceduralTextures } from './engine/ProceduralTextures';
 import { InputManager } from './engine/InputManager';
 import { CityBuilder, type LightningSample, type SectorLayout, blimpPose, lightningAt } from './world/CityBuilder';
@@ -589,9 +610,24 @@ class App {
   private benchProgramsStart = 0;
   private benchWarmMs = 0;
   private benchStartMs = 0;
-  private benchRec: FrameRecorder | null = null;
+  /** 12E-1a: one recorder per BENCH_SECTORS entry (run-level refresh is computed over all of them at the end). */
+  private benchRecs: FrameRecorder[] = [];
   private benchScratch: Float32Array | null = null;
-  private benchGpu: GpuTimer | null = null;
+  /** 12E-1a frame probe (CPU submission ms + the GPU timer) installed as Renderer.gpuTimer during the run. */
+  private benchProbe: FrameProbe | null = null;
+  private benchTexStart = 0;
+  private benchGeoStart = 0;
+  /** 12E-1a idle rAF median before the run (uncapped check; measured at boot under ?bench=1 only). */
+  private benchIdleRafMs = 0;
+  // --- 12E-1a `?bench=1&profile=1` ---
+  private readonly profileMode: boolean;
+  private readonly profileFake: boolean;
+  private readonly profileQuick: boolean;
+  private profileRun: ProfileRunner | null = null;
+  private readonly profilePose = { pos: new THREE.Vector3(), yaw: 0, pitch: 0 };
+  /** P3 boss (held by reference: summons activating earlier pool slots shift the active index). */
+  private profileBoss: ReturnType<EnemyManager['debugEnemy']> = null;
+  private profileFxT = 0;
   private readonly benchResults: BenchSectorResult[] = [];
   private readonly benchPropSeen = new Set<number>();
 
@@ -610,9 +646,16 @@ class App {
     const params = new URLSearchParams(window.location.search);
     // 12D-1a: `?bench=1` runs the scripted benchmark (quality from `?quality=`, default HIGH).
     this.benchMode = params.get('bench') === '1';
+    // 12E-1a: `?bench=1&profile=1` runs the GPU profiler instead (`&profileFake=1`: CPU + gl.finish stand-in timer).
+    this.profileMode = this.benchMode && params.get('profile') === '1';
+    this.profileFake = this.profileMode && params.get('profileFake') === '1';
+    // Gate P only: `&profileQuick=1` shortens the protocol, honoured only with the fake timer (SwiftShader ~1 fps).
+    this.profileQuick = this.profileFake && params.get('profileQuick') === '1';
     const q = params.get('quality')?.toUpperCase() ?? (this.benchMode ? 'HIGH' : undefined);
     this.qualityOverride = !!q && q in QUALITY_PRESETS;
     if (this.qualityOverride) this.renderer.setQuality(q as QualityPreset);
+    // 12E-1a: measured runs render at scale 1 (profile always; bench unless a whitelisted `?scale=`).
+    if (this.benchMode) this.renderer.renderScale = benchRenderScale(params);
     const flt = params.get('filter')?.toUpperCase() as ScreenFilterId | undefined;
     this.filterOverride = !!flt && SCREEN_FILTERS.some((f) => f.id === flt);
     if (this.filterOverride && flt) this.renderer.setFilter(flt);
@@ -1659,15 +1702,162 @@ class App {
     const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
     this.player.invulnerable = true;
     this.clock.hitstopDisabled = true;
-    this.benchGpu = GpuTimer.create(gl);
-    this.renderer.gpuTimer = this.benchGpu;
-    this.benchRec = new FrameRecorder(BENCH_FRAME_CAP);
+    const timer = GpuTimer.create(gl);
+    // 12E-1a profile: needs a GPU timer query (or the explicit SwiftShader stand-in); otherwise the normal bench.
+    const profile = this.profileMode && (timer !== null || this.profileFake);
+    if (this.profileMode && !profile) this.benchNotice(PROFILE_NO_TIMER);
+    this.benchProbe = new FrameProbe(gl, profile && this.profileFake ? null : timer, profile && this.profileFake);
+    this.renderer.gpuTimer = this.benchProbe;
     this.benchScratch = new Float32Array(BENCH_FRAME_CAP);
     this.benchResults.length = 0;
     this.benchStartMs = performance.now();
     this.deploy();
+    if (profile) {
+      this.profileRun = new ProfileRunner(this.profileHost(this.benchProbe), this.profileQuick);
+      this.profileRun.start();
+      return;
+    }
+    this.benchRecs = BENCH_SECTORS.map(() => new FrameRecorder(BENCH_FRAME_CAP));
     this.benchSector = 0;
     await this.benchEnterSector(BENCH_SECTORS[0]);
+  }
+
+  /** ?bench=1 boot (before the loop starts): idle rAF median with nothing rendering (uncapped check). */
+  async measureIdleRaf(): Promise<void> {
+    if (this.benchMode) this.benchIdleRafMs = await measureIdleRaf();
+  }
+
+  /** Small top banner (bench / profile notices). */
+  private benchNotice(text: string): void {
+    const el = document.createElement('div');
+    el.textContent = text;
+    el.style.cssText =
+      'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:101;padding:6px 14px;border:1px solid #ff6a6a;' +
+      'background:rgba(20,4,8,0.9);color:#ffd0d0;font:12px "JetBrains Mono",Consolas,monospace;letter-spacing:0.12em;pointer-events:none;';
+    document.body.appendChild(el);
+    console.warn('[STRAND-PROFILE]', text);
+  }
+
+  /** Shared env block of the bench / profile JSON (run-level refresh + uncapped). */
+  private benchEnv(refresh: RefreshStats): BenchEnv {
+    const r = this.renderer;
+    const uncapped = isUncapped(this.benchIdleRafMs, refresh.refreshMs);
+    const gl = r.renderer.getContext() as WebGL2RenderingContext;
+    const g = gpuStrings(gl);
+    const commit = benchCommit();
+    return {
+      userAgent: navigator.userAgent,
+      gpuRenderer: g.renderer,
+      gpuVendor: g.vendor,
+      canvasW: r.renderer.domElement.width,
+      canvasH: r.renderer.domElement.height,
+      dpr: r.renderer.getPixelRatio(),
+      quality: r.qualityPreset,
+      lowLatency: r.isLowLatency,
+      msaaSamples: r.composer.renderTarget1.samples,
+      commit,
+      uncapped,
+      idleRafMs: this.benchIdleRafMs,
+      refreshMs: refresh.refreshMs,
+      refreshMsRaw: refresh.refreshMsRaw,
+      refreshHz: refresh.refreshHz,
+      vrrSuspect: refresh.vrrSuspect,
+      budgetMs: benchBudgetMs(uncapped, refresh.refreshMs),
+    };
+  }
+
+  /** 12E-1a profile host: views (sector + pose + P3 boss), warm-up, toggle targets, result delivery. */
+  private profileHost(probe: FrameProbe): ConstructorParameters<typeof ProfileRunner>[0] {
+    return {
+      probe,
+      enterView: (view) => this.profileEnterView(view),
+      warmUp: () => this.warmUp(),
+      targets: () => ({
+        scene: this.renderer.scene,
+        cityRoot: this.city.root,
+        renderer: this.renderer,
+        city: this.city,
+        overrides: (this.profileRun as ProfileRunner).overrides,
+      }),
+      env: (refresh) => ({ ...this.benchEnv(refresh), timer: probe.isFake ? 'fake' : 'EXT_disjoint_timer_query_webgl2' }),
+      finish: (result) => this.profileFinish(result),
+    };
+  }
+
+  private async profileEnterView(view: ProfileViewId): Promise<void> {
+    this.profileBoss = null;
+    await this.rebuildWarm(PROFILE_VIEW_SECTOR[view]);
+    this.setState('PLAYING');
+    const L = this.layout;
+    const pose = this.profilePose;
+    // P1 S1 / P2 S4 / P3 S5: player spawn at eye height, playerSpawnYaw (the player stands there: P3 boss has line of
+    // sight). P2 (director decision 12E-1a) looks 5° down the street: road, cars, lamps and façades in frame.
+    pose.pos.copy(L.playerSpawn).setY(L.playerSpawn.y + PLAYER.EYE_HEIGHT);
+    pose.yaw = L.playerSpawnYaw;
+    pose.pitch = view === 'P2' ? PROFILE_P2_PITCH : 0;
+    if (view !== 'P3') return;
+    this.player.spawn(L.playerSpawn, L.playerSpawnYaw);
+    const cam = this.renderer.camera;
+    cam.position.copy(pose.pos);
+    cam.rotation.set(pose.pitch, pose.yaw, 0, 'YXZ');
+    cam.updateMatrixWorld();
+    this.benchPlaceBoss();
+    this.fxBossPhase2();
+    for (let i = 0; ; i++) {
+      const e = this.enemies.debugEnemy(i);
+      if (!e) break;
+      if (e.isBoss && e.alive) {
+        this.profileBoss = e;
+        break;
+      }
+    }
+    this.profileFxT = 0;
+  }
+
+  /** 12E-1a profile (per frame, after the player-camera / attract writes): fixed view pose. */
+  private profileApplyPose(cam: THREE.PerspectiveCamera): void {
+    const p = this.profilePose;
+    cam.position.copy(p.pos);
+    cam.rotation.set(p.pitch, p.yaw, 0, 'YXZ');
+  }
+
+  /**
+   * 12E-1a profile (per frame, after fixedUpdate / `fx.rainDrops`, before enemies.frameUpdate): lens-drop override and
+   * the P3 boss pin (25 m ahead of the camera) with a ring + spark burst at her every second. Allocation-free.
+   */
+  private profileFrameHook(cam: THREE.PerspectiveCamera, realDt: number): void {
+    const run = this.profileRun as ProfileRunner;
+    if (run.overrides.lensDropsOff) this.renderer.postFx.rainDrops = 0;
+    const boss = this.profileBoss;
+    if (run.view !== 'P3' || !boss || !boss.alive) return;
+    let bi = -1;
+    for (let i = 0; ; i++) {
+      const e = this.enemies.debugEnemy(i);
+      if (!e) break;
+      if (e === boss) {
+        bi = i;
+        break;
+      }
+    }
+    if (bi < 0) return;
+    cam.getWorldDirection(_dbgF);
+    _dbgP.copy(cam.position).addScaledVector(_dbgF, PROFILE_BOSS_DIST_M);
+    _dbgP.y = Math.max(_dbgP.y, cam.position.y) + 4;
+    this.enemies.debugPlace(bi, _dbgP.x, _dbgP.y, _dbgP.z, Math.atan2(-_dbgF.x, -_dbgF.z));
+    this.profileFxT += realDt;
+    if (this.profileFxT >= PROFILE_BOSS_FX_EVERY_S) {
+      this.profileFxT -= PROFILE_BOSS_FX_EVERY_S;
+      this.effects.spawnRing(_dbgP, UP, VALKYRIE_BEHAVIOUR.WING_COLOR_P2, 4, 0.5, 14, 0.6);
+      this.effects.burst(_dbgP, UP, BURST.SPARK);
+    }
+  }
+
+  private profileFinish(result: ProfileResult): void {
+    this.renderer.gpuTimer = null;
+    const json = JSON.stringify(result);
+    console.log('[STRAND-PROFILE]', json);
+    window.__STRAND_PROFILE__ = result;
+    showProfilePanel(result, json);
   }
 
   private async benchEnterSector(index: number): Promise<void> {
@@ -1693,12 +1883,15 @@ class App {
       this.benchNextFire = BENCH_FIRE_EVERY_S;
       this.benchNextLightning = BENCH_LIGHTNING_EVERY_S;
       this.benchBossPlaced = false;
-      this.benchRec?.reset();
-      this.benchGpu?.resetSamples();
+      this.benchRecs[this.benchSector]?.reset();
+      this.benchProbe?.resetSamples();
       this.benchProgramsStart = this.renderer.programCount;
+      const mem = this.renderer.renderer.info.memory;
+      this.benchTexStart = mem.textures;
+      this.benchGeoStart = mem.geometries;
       return;
     }
-    const rec = this.benchRec;
+    const rec = this.benchRecs[this.benchSector];
     if (!rec) return;
     rec.record(rawMs, this.renderer.drawCalls);
     this.benchT += dt;
@@ -1723,8 +1916,17 @@ class App {
     }
     if (this.benchT < BENCH_RECORD_S) return;
     const scratch = this.benchScratch ?? new Float32Array(BENCH_FRAME_CAP);
+    const probe = this.benchProbe;
+    const mem = this.renderer.renderer.info.memory;
     this.benchResults.push(
-      sectorResult(BENCH_SECTORS[this.benchSector], rec, scratch, this.benchProgramsStart, this.renderer.programCount, this.benchWarmMs, this.benchGpu),
+      sectorResult(BENCH_SECTORS[this.benchSector], rec, scratch, this.benchProgramsStart, this.renderer.programCount, this.benchWarmMs, probe ? probe.gpu : null, {
+        cpu: probe ? probe.cpu : null,
+        renderScale: this.renderer.renderScale,
+        texturesStart: this.benchTexStart,
+        texturesEnd: mem.textures,
+        geometriesStart: this.benchGeoStart,
+        geometriesEnd: mem.geometries,
+      }),
     );
     this.benchSector++;
     if (this.benchSector < BENCH_SECTORS.length) {
@@ -1756,25 +1958,22 @@ class App {
   private benchFinish(): void {
     this.benchPhase = 'DONE';
     this.renderer.gpuTimer = null;
-    const r = this.renderer;
-    const gl = r.renderer.getContext() as WebGL2RenderingContext;
-    const g = gpuStrings(gl);
-    const commit = benchCommit();
+    // 12E-1a: refresh detected once over every recorded frame of the run; per-sector counts use it.
+    let total = 0;
+    for (const rec of this.benchRecs) total += rec.n;
+    const all = new Float32Array(Math.max(1, total));
+    let o = 0;
+    for (const rec of this.benchRecs) {
+      all.set(rec.dt.subarray(0, rec.n), o);
+      o += rec.n;
+    }
+    const refresh = refreshStats(all, total, new Float32Array(Math.max(1, total)));
+    const env = this.benchEnv(refresh);
+    this.benchResults.forEach((s, i) => applyRunRefresh(s, this.benchRecs[i], env.budgetMs));
     const result: BenchResult = {
       schema: BENCH_SCHEMA,
-      commit,
-      env: {
-        userAgent: navigator.userAgent,
-        gpuRenderer: g.renderer,
-        gpuVendor: g.vendor,
-        canvasW: r.renderer.domElement.width,
-        canvasH: r.renderer.domElement.height,
-        dpr: r.renderer.getPixelRatio(),
-        quality: r.qualityPreset,
-        lowLatency: r.isLowLatency,
-        msaaSamples: r.composer.renderTarget1.samples,
-        commit,
-      },
+      commit: env.commit,
+      env,
       sectors: this.benchResults.slice(),
       totalS: (performance.now() - this.benchStartMs) / 1000,
     };
@@ -2079,6 +2278,8 @@ class App {
       this.tick(realDt);
       // 12D-1a ?bench=1: raw rAF delta (unclamped) + this frame's draw calls.
       if (this.benchPhase !== 'DONE') this.benchFrame(rawMs);
+      // 12E-1a ?bench=1&profile=1: the profiler's state machine (settle / record / toggle).
+      if (this.profileRun !== null) this.profileRun.frame(rawMs);
     };
     requestAnimationFrame(frame);
   }
@@ -2420,6 +2621,7 @@ class App {
       }
       // 12D-1a ?bench=1: override the player camera with the attract camera on layout.cinematicPath.
       if (this.benchMode) this.attract.apply(cam, alpha, realDt);
+      if (this.profileRun !== null) this.profileApplyPose(cam);
       cam.updateMatrixWorld();
       this.viewModel.syncEnvironment(this.player.cameraEuler);
       // 12B-3 / 12B-4 indoor query (interior AABBs, zero allocations): weapon drying, room acoustics, lens drops.
@@ -2430,6 +2632,7 @@ class App {
       this.equipment.vmFrame.indoor = this.indoor;
       this.equipment.frameUpdate(frozen ? 0 : realDt, cam, _lookDelta.yaw, _lookDelta.pitch);
       fx.rainDrops = 0.6 * this.viewModel.wetAmount;
+      if (this.profileRun !== null) this.profileFrameHook(cam, realDt);
       this.updateInteract(frozen);
       this.enemies.frameUpdate(realDt, simDt, alpha);
       this.camVel.copy(this.player.velocity);
@@ -2821,6 +3024,8 @@ declare global {
     __STRAND_DEBUG__?: Record<string, unknown>;
     /** 12D-1a `?bench=1` result (also logged as `[STRAND-BENCH] <json>`). */
     __STRAND_BENCH__?: BenchResult;
+    /** 12E-1a `?bench=1&profile=1` result (also logged as `[STRAND-PROFILE] <json>`). */
+    __STRAND_PROFILE__?: ProfileResult;
   }
 }
 
@@ -2836,6 +3041,8 @@ function boot(): void {
       const app = new App(container);
       // 12D-1a: compile every program of the first district before the loading overlay lifts.
       await app.warmUp();
+      // 12E-1a ?bench=1: idle rAF median before the loop renders anything (uncapped detection).
+      await app.measureIdleRaf();
       app.start();
       loading?.classList.add('hidden');
       document.getElementById('title')?.classList.add('visible');
