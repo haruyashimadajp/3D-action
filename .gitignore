@@ -1,0 +1,18 @@
+# Unreal Engine generated folders (rebuilt locally; never commit)
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.vs/
+.idea/
+.vscode/
+*.xcworkspace
+*.xcodeproj
+**/Plugins/*/Binaries/
+**/Plugins/*/Intermediate/
+
+# macOS
+.DS_Store
+
+# Local Claude Code settings
+.claude/settings.local.json

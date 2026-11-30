@@ -1,0 +1,10 @@
+# Unreal binary assets and DCC source files go through Git LFS (run `git lfs install` once per machine before committing them).
+*.uasset filter=lfs diff=lfs merge=lfs -text lockable
+*.umap   filter=lfs diff=lfs merge=lfs -text lockable
+*.fbx    filter=lfs diff=lfs merge=lfs -text
+*.blend  filter=lfs diff=lfs merge=lfs -text
+DCC/**/*.png filter=lfs diff=lfs merge=lfs -text
+DCC/**/*.tga filter=lfs diff=lfs merge=lfs -text
+DCC/**/*.exr filter=lfs diff=lfs merge=lfs -text
+DCC/**/*.wav filter=lfs diff=lfs merge=lfs -text
+# Documentation screenshots stay as normal git files (no LFS quota).
