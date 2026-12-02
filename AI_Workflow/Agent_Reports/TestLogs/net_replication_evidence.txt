@@ -1,0 +1,16 @@
+LogProjectGame: [Test.Phase0.ReplicationSmoke] Driver active (Target=5, Timeout=150s).
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER spawned Phase0RepTestActor_0 (NetMode=2).
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER ReplicatedCounter=1
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER client connected; starting increments.
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER ReplicatedCounter=2
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER ReplicatedCounter=3
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER ReplicatedCounter=4
+LogProjectGame: [Test.Phase0.ReplicationSmoke] SERVER ReplicatedCounter=5
+LogProjectGame: [Test.Phase0.ReplicationSmoke] Driver active (Target=5, Timeout=150s).
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT OnRep ReplicatedCounter=1
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT found replicated actor Phase0RepTestActor_0 (initial Counter=1).
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT OnRep ReplicatedCounter=2
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT OnRep ReplicatedCounter=3
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT OnRep ReplicatedCounter=4
+LogProjectGame: [Test.Phase0.ReplicationSmoke] CLIENT OnRep ReplicatedCounter=5
+LogProjectGame: Display: [Test.Phase0.ReplicationSmoke] RESULT=PASS (client observed server-replicated ReplicatedCounter=5 >= 5)

@@ -2,7 +2,13 @@
 
 **Purpose:** This document transfers the current project direction and working assumptions into a new ChatGPT, Gemini, or Claude session. Treat it as the project's baseline, not as an immutable specification. Identify unresolved decisions and ask only essential questions before locking them.
 
-**Last updated:** 2026-11-30 (§10, §12-7 and §13 updated with confirmed decisions)
+**Last updated:** 2026-12-01 (Baseline decisions locked; superseded for implementation details by the Master Specifications below)
+
+> **Master Specifications (2026-12-01, Approved v1.1 — Subagent-Audited & Director-Approved):**
+> - [`Game_Design/01_Master_GDD_and_Vertical_Slice.md`](Game_Design/01_Master_GDD_and_Vertical_Slice.md) (`GDD-001`)
+> - [`Technical_Design/01_Technical_Architecture_UE5.8.md`](Technical_Design/01_Technical_Architecture_UE5.8.md) (`TDD-001`)
+> - [`Rendering/01_Rendering_Performance_and_Asset_Budget.md`](Rendering/01_Rendering_Performance_and_Asset_Budget.md) (`RND-001`)
+> - [`Pipeline/01_AI_Workflow_and_Production_Plan.md`](Pipeline/01_AI_Workflow_and_Production_Plan.md) (`PLN-001`)
 
 ---
 
@@ -233,29 +239,37 @@ Console development requires more than selecting a build target. It may require 
 
 ## 12. Decisions still open
 
-The next session should help the user decide these in a sensible order:
+Most architectural decisions from the initial handoff were resolved on 2026-12-01 (see §13 and `GDD-001`–`PLN-001`). Remaining open items (intentionally deferred until after Vertical Slice validation or Director sign-off):
 
-1. Game setting, premise, and art direction.
-2. FPS, TPS, or a deliberate hybrid.
-3. Core gameplay loop and distinctive mechanic.
-4. Single-player, multiplayer, or both.
-5. Linear campaign, hub-based structure, open world, or another structure.
-6. Target consoles (if any) and minimum PC hardware.
-7. ~~Current development computer~~ — decided: the M2 Pro Mac (see §13). A hardware budget for later upgrades is still open.
-8. Team/budget constraints for paid DCC, mocap, asset libraries, and plugins.
-9. Whether the user wants to author all specifications personally or have Gemini draft them for the user to approve.
-10. Exact Unreal Engine version and model/tool selections, after checking current compatibility and access.
+1. Official game title, detailed world lore, and full narrative script (hooks preserved in architecture).
+2. Final macro world structure beyond Sector 01 (seamless open world vs. multiple large linked open sectors).
+3. Future console targets (PS5 / Xbox) and Windows build machine/CI timing after PC (macOS + Windows) Vertical Slice validation.
+4. Hardware upgrade budget (if any) beyond the current M2 Pro Mac (32 GB RAM / ~200 GB free storage).
+5. Post-VS expansion priorities (second enemy faction: Armed Humans vs. Anomalous Entities; TPS mode activation timing).
 
-Do not ask all ten questions at once. Start with the decisions that affect architecture most.
+## 13. Decisions confirmed
 
-## 13. Decisions confirmed on 2026-11-30
+### Confirmed on 2026-11-30
+- **Perspective:** FPS for now. Keep the camera and animation architecture from ruling out a later TPS mode without reason.
+- **Development machine:** Apple M2 Pro Mac only (see §10).
+- **Where Claude Code runs:** Locally on that Mac, with Unreal Engine installed, so builds and launches can be verified. Screenshots for visual review may be taken by the user and shared with Claude. Specifications define fixed benchmark cameras.
+- **Source control:** GitHub repository `haruyashimadajp/3D-action`, branch `main`, holds documents, code, and non-secret text configuration. Binary Unreal assets stay local on the Mac for now (guarded by `.gitignore`).
+- **Schedule and art:** Quality over speed, with no deadline. Asset libraries, scanned assets, and the user's own hands-on work are all acceptable where they serve quality.
+- **Previous project:** Three.js game *STRAND // PROTOCOL* is archived on `on-browse` (reference only).
 
-- **Perspective:** FPS for now. This may change later, so keep the camera and animation architecture from ruling out a later TPS mode without reason.
-- **Development machine:** the M2 Pro Mac only (see §10).
-- **Where Claude Code runs:** locally, on that Mac, with Unreal Engine installed, so builds and launches can be verified. Screenshots for visual review may be taken by the user and shared with Claude. Specifications should still define the fixed camera positions to capture.
-- **Source control:** the GitHub repository `haruyashimadajp/3D-action`, branch `main`, holds documents, code and text configuration. For now the Unreal project and its binary assets stay on the Mac. If GitHub becomes impractical for binary assets, the project may move to Perforce.
-- **Schedule and art:** quality over speed, with no deadline. Final-quality models, materials and animation are not expected from AI scripts alone. Asset libraries, scanned assets and the user's own hands-on work are all acceptable where they serve quality.
-- **Previous project:** the earlier browser (Three.js) game, *STRAND // PROTOCOL*, is archived on the `on-browse` branch. Some of its ideas may carry over: rain-soaked multi-layer cyberpunk city, wire grapple mobility, 4-state stealth AI, telegraphed enemy fire, and the helmet-visor HUD. Treat them as references, not requirements.
+### Confirmed on 2026-12-01
+- **Engine & Project:** Unreal Engine **5.8.4**, canonical project `Game/ProjectGame.uproject` (`ProjectGame` / `ProjectGameEditor`), `arm64`-only Mac Development builds.
+- **Multiplayer Mode:** **1–4 player Co-op PvE** (fully playable solo), server-authoritative C++ + GAS architecture (Listen Server baseline, Dedicated-ready; LAN/`OnlineSubsystemNull` for VS, EOS in Phase 3b).
+- **Setting & Long-Term Vision:** Modern-to-near-future **quarantined zone reclaimed by nature**; full vision combines grounded tactical gunplay, synchronized tactical gadgets, extreme environmental hazards/anomalies, and narratively motivated multi-faction enemies (Autonomous Units, Armed Humans, Anomalous Entities).
+- **World Architecture:** World Partition from Day 1, starting with one dense 250m × 250m Vertical Slice (**Sector 01: Overgrown Quarantine Checkpoint & Research Gate**).
+- **Vertical Slice Combat Triad:**
+  - Weapon: Modular Tactical Assault Rifle (`WPN_AR_Carbine`).
+  - Gadget: **Tactical Recon Pulse** (`GAD_ReconPulse`) with squad-synchronized visor highlights.
+  - Environmental Hazard: **Anomaly Fog Surge** (`ENV_AnomalyFogSurge`) with contamination pockets and respirator filter depletion.
+  - First Enemy: **Autonomous Security Unit** (`AI_AutoSec_Sentinel`) with modular breakable armor plates, glowing weakpoint core, and 4-state Server-only StateTree.
+- **Platforms & Performance Mandate:** **macOS + Windows PC** initially; **60 FPS mandatory (`<= 16.67 ms`)** on reference M2 Pro Mac (32 GB RAM, ~200 GB free storage). Phase 0 Rendering Benchmark Gate locks optimal Metal 3 settings before full art production.
+- **Budget & Tooling:** Actively prioritize free tools and assets (Fab / Quixel Megascans, Blender, Epic Lyra / Game Animation Sample, UE5 PCG / Control Rig / Niagara / MetaSounds) unified via 4 Project Master Materials and tracked in `Asset_License_Ledger.md`.
+- **Specification & Implementation Workflow:** Director + Gemini align in Japanese -> Gemini authors English specs -> Independent Subagent audits specs -> Director reviews and approves -> **Gemini 4 Neon** executes local implementation & verification on M2 Pro Mac (with Claude Code remaining fully compatible for parallel or handoff work via standardized `AI_Workflow/Tasks/` specs).
 
 ---
 

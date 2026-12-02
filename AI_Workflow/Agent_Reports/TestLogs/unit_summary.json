@@ -1,0 +1,14 @@
+{
+  "filter": "Test.Phase0.SanityAndGAS",
+  "succeeded": 1,
+  "succeededWithWarnings": 0,
+  "failed": 0,
+  "notRun": 0,
+  "tests": [
+    {
+      "name": "Test.Phase0.SanityAndGAS",
+      "state": "Success",
+      "errors": []
+    }
+  ]
+}

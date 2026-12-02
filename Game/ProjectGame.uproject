@@ -1,0 +1,36 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "",
+	"Description": "Co-op tactical FPS Vertical Slice (TDD-001)",
+	"Modules": [
+		{
+			"Name": "ProjectGame",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "ProjectGameEditor",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
+		}
+	],
+	"Plugins": [
+		{ "Name": "GameplayAbilities", "Enabled": true },
+		{ "Name": "EnhancedInput", "Enabled": true },
+		{ "Name": "StateTree", "Enabled": true },
+		{ "Name": "GameplayStateTree", "Enabled": true },
+		{ "Name": "OnlineSubsystem", "Enabled": true },
+		{ "Name": "OnlineSubsystemNull", "Enabled": true },
+		{ "Name": "PCG", "Enabled": true },
+		{ "Name": "Niagara", "Enabled": true },
+		{ "Name": "PythonScriptPlugin", "Enabled": true, "TargetAllowList": [ "Editor" ] },
+		{ "Name": "EditorScriptingUtilities", "Enabled": true, "TargetAllowList": [ "Editor" ] },
+		{ "Name": "CommonUI", "Enabled": false },
+		{ "Name": "OnlineSubsystemEOS", "Enabled": false },
+		{ "Name": "OnlineServicesEOS", "Enabled": false },
+		{ "Name": "OnlineServicesEOSGS", "Enabled": false },
+		{ "Name": "EOSShared", "Enabled": false },
+		{ "Name": "AndroidFileServer", "Enabled": false }
+	]
+}

@@ -16,3 +16,22 @@ DerivedDataCache/
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Unreal binary assets (kept local on dev Mac until deliberate Git LFS / Perforce migration)
+# Before removing these lines to track assets in GitHub, run `git lfs install` (.gitattributes is pre-configured).
+*.uasset
+*.umap
+
+# Local secrets (e.g., Epic Online Services credentials — NEVER commit)
+*LocalSecrets*.ini
+*.secret.ini
+
+# UAT-generated per-build artifacts (TASK-001 hygiene)
+Game/Build/*/FileOpenOrder/
+Game/Build/*/Game.PackageVersionCounter
+
+# Agent evidence: keep text/JSON summaries only
+AI_Workflow/Agent_Reports/TestLogs/**/*.csv.gz
+AI_Workflow/Agent_Reports/TestLogs/**/*-backup-*.log
+Game/Build/*/Resources/Info.Template.plist
+Game/Build/*/Resources/Sandbox.*.entitlements

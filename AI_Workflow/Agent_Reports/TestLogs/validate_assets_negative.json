@@ -1,0 +1,56 @@
+{
+  "root": "/Game",
+  "ledger": "/Users/shimada/3D-action/Documentation/Pipeline/Asset_License_Ledger.md",
+  "ledgerPrefixes": [
+    "Bench/"
+  ],
+  "ledgerRejectedPrefixes": [
+    "Characters/Animations/LyraBase/",
+    "Characters/Animations/GameAnimSample/",
+    "Characters/Animations/FPSWeapon/"
+  ],
+  "assetsChecked": 23,
+  "violations": [
+    {
+      "asset": "/Game/ValidatorNegativeTest/T_Test_Forbidden8K_BC",
+      "rule": "license-ledger",
+      "detail": "folder not registered in Asset_License_Ledger.md"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/T_Test_Forbidden8K_BC",
+      "rule": "texture-8k-forbidden",
+      "detail": "8192x8192 > 4096"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/SM_Test_HighPolyNoLOD",
+      "rule": "license-ledger",
+      "detail": "folder not registered in Asset_License_Ledger.md"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/SM_Test_HighPolyNoLOD",
+      "rule": "lod-missing",
+      "detail": "non-Nanite 58540 tris with 1 LOD(s); requires LOD0-LOD3"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/SM_Test_HighPolyNoLOD",
+      "rule": "collision-missing",
+      "detail": "no simple (box/convex) collision"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/BadNameCube",
+      "rule": "naming",
+      "detail": "StaticMesh must start with 'SM_'"
+    },
+    {
+      "asset": "/Game/ValidatorNegativeTest/BadNameCube",
+      "rule": "license-ledger",
+      "detail": "folder not registered in Asset_License_Ledger.md"
+    },
+    {
+      "asset": "/Game/Characters/Animations/FPSWeapon/SM_Test_PendingPackAsset",
+      "rule": "license-ledger",
+      "detail": "ledger row for 'Characters/Animations/FPSWeapon/' is TBD/PENDING (not approved)"
+    }
+  ],
+  "result": "FAIL"
+}

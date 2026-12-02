@@ -1,0 +1,8 @@
+{
+  "test": "Test.Phase0.ReplicationSmoke",
+  "runner": "2-process listen server + client",
+  "clientExitCode": 0,
+  "serverIncrements": 5,
+  "clientOnRepEvents": 5,
+  "result": "RESULT=PASS (client observed server-replicated ReplicatedCounter=5 >= 5)"
+}

@@ -1,0 +1,105 @@
+# TASK-001 Step 0.1 Preflight — 2026-12-01T11:00:58Z
+UE_ROOT=/Users/shimada/Documents/UE_5.8
+-- Build.version
+{
+	"MajorVersion": 5,
+	"MinorVersion": 8,
+	"PatchVersion": 4,
+	"Changelist": 58902052,
+	"CompatibleChangelist": 55116800,
+	"IsLicenseeVersion": 0,
+	"IsPromotedBuild": 1,
+	"BranchName": "++UE5+Release-5.8"
+}
+-- LauncherInstalled.dat AppVersion
+			"AppVersion": "5.8.4-58902052+++UE5+Release-5.8-Mac",
+-- uname -m: arm64
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Apple M2 Pro
+hw.memsize=34359738368
+-- xcodebuild -version
+Xcode 27.2
+Build version 27B52
+macOS SDK: 27.2
+Apple metal version 32023.922 (metalfe-32023.922.4)
+-- UBT Xcode window (Engine/Config/Apple/Apple_SDK.json)
+		"MainVersion": "26.1.1",
+		"MinVersion": "15.2.0",
+		"MaxVersion": "27.9.0",
+-- BaseEngine.ini [/Script/MacTargetPlatform.MacTargetSettings] defaults
+[/Script/MacTargetPlatform.MacTargetSettings]
+MetalLanguageVersion=7
++TargetedRHIs=SF_METAL_SM5
++TargetedRHIs=SF_METAL_SM6
+UseFastIntrinsics=False
+EnableMathOptimisations=True
+StripIndividualMetalLibs=False
+TargetArchitecture=MacTargetArchitectureUniversal
+EditorTargetArchitecture=MacTargetArchitectureUniversal
+EditorDefaultArchitecture=MacTargetArchitectureHost
+DefaultArchitecture=MacTargetArchitectureHost
+bBuildAllSupportedOnBuildMachine=true
+AudioSampleRate=48000
+-- MacTargetSettings.h keys
+25:    MacMetalSLStandard_3_0 = 8 UMETA(DisplayName="Metal v3.0 (13.0+)"),
+39:	MacTargetArchitectureAppleSilicon = 2 UMETA(DisplayName="Apple Silicon"),
+62:	TArray<FString> TargetedRHIs;
+70:	EMacTargetArchitecture EditorTargetArchitecture;
+78:	EMacTargetArchitecture TargetArchitecture;
+86:	EMacTargetArchitecture EditorDefaultArchitecture;
+94:	EMacTargetArchitecture DefaultArchitecture;
+106:    int32 MetalLanguageVersion;
+-- UAT arch params (ProjectParams.cs)
+1062:			SpecifiedArchString = ParseParamValueIfNotSpecified(Command, SpecifiedArchitecture, "specifiedarchitecture", null);
+1065:			ServerArchString = ParseParamValueIfNotSpecified(Command, ServerArchitecture, "serverarchitecture", ServerArchString);
+1066:			EditorArchString = ParseParamValueIfNotSpecified(Command, EditorArchitecture, "editorarchitecture", EditorArchString);
+1067:			ClientArchString = ParseParamValueIfNotSpecified(Command, ClientArchitecture, "clientarchitecture", ClientArchString);
+1068:			ProgramArchString = ParseParamValueIfNotSpecified(Command, ProgramArchitecture, "programarchitecture", ProgramArchString);
+-- UBT arch param (TargetDescriptor.cs)
+536:				string ParamArchitectureList = Arguments.GetStringOrDefault("-Architecture=", "") + Arguments.GetStringOrDefault("-Architectures=", "");
+-- MacPlatform.Automation.cs reads TargetArchitecture
+36:			PlatformEngineConfig.GetString("/Script/MacTargetPlatform.MacTargetSettings", "TargetArchitecture", out ConfigTargetArchicture);
+-- Niagara templates (Systems)
+AttributeReaderTrails.uasset
+DirectionalBurst.uasset
+DirectionalBurstLightweight.uasset
+FountainLightweight.uasset
+MinimalLightweight.uasset
+RadialBurst.uasset
+SimpleExplosion.uasset
+-- Niagara templates (Emitters)
+BlowingParticles.uasset
+ConfettiBurst.uasset
+DirectionalBurst.uasset
+DynamicBeam.uasset
+Fountain.uasset
+HangingParticulates.uasset
+LocationBasedRibbon.uasset
+Minimal.uasset
+OmnidirectionalBurst.uasset
+RecycleParticlesInView.uasset
+SimpleSpriteBurst.uasset
+SingleLoopingParticle.uasset
+StaticBeam.uasset
+UpwardMeshBurst.uasset
+-- Stat symbols
+70:extern RHI_API int32 GNumDrawCallsRHI[MAX_NUM_GPUS];
+1250:RHI_API uint32 RHIGetGPUFrameCycles(uint32 GPUIndex = 0);
+2265:uint32 GGPUFrameTime = 0;
+  (GGPUFrameTime: NOT declared in any public header -> use RHIGetGPUFrameCycles())
+8:extern RENDERCORE_API uint32 GRenderThreadTime;
+17:extern RENDERCORE_API uint32 GGameThreadTime;
+476:	virtual int64 GetPoolSize() const = 0;
+  r.GPUCsvStatsEnabled: 1 def(s); r.GPUStatsEnabled defs in Runtime: 0 (does not exist in 5.8.4)
+-- HighDPI
+1023:			GConfig->GetBool(TEXT("/Script/Engine.UserInterfaceSettings"), TEXT("bAllowHighDPIInGameMode"), bRequestEnableHighDPI, GEngineIni);
+1026:		bool bEnableHighDPI = bRequestEnableHighDPI && !FParse::Param(FCommandLine::Get(), TEXT("nohighdpi"));
+-- Disk
+Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk3s5   460Gi   308Gi   129Gi    71%    3.4M  1.4G    0%   /System/Volumes/Data
+free=138.5 GB (decimal) / 129.0 GiB  -> stop threshold 80 GB: PASS
+-- DDC
+627M	/Users/shimada/Library/Application Support/Epic/UnrealEngine/Common/DerivedDataCache
+du: /Users/shimada/Library/Application Support/Epic/Zen: No such file or directory

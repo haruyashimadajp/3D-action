@@ -1,0 +1,15 @@
+{
+  "root": "/Game",
+  "ledger": "/Users/shimada/3D-action/Documentation/Pipeline/Asset_License_Ledger.md",
+  "ledgerPrefixes": [
+    "Bench/"
+  ],
+  "ledgerRejectedPrefixes": [
+    "Characters/Animations/LyraBase/",
+    "Characters/Animations/GameAnimSample/",
+    "Characters/Animations/FPSWeapon/"
+  ],
+  "assetsChecked": 19,
+  "violations": [],
+  "result": "PASS"
+}

@@ -1,0 +1,47 @@
+Setting up bundled DotNet SDK
+/Users/shimada/Documents/UE_5.8/Engine/Binaries/ThirdParty/DotNet/10.0/mac-arm64
+Running dotnet Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll ProjectGameEditor Mac Development -Project=/Users/shimada/3D-action/Game/ProjectGame.uproject -Architecture=arm64 -WaitMutex -NoHotReloadFromIDE
+Log file: /Users/shimada/Library/Application Support/Epic/UnrealBuildTool/Log.txt
+Determining max actions to execute in parallel (10 physical cores, 10 logical cores)
+  Executing up to 10 processes, one per physical core
+Using 'git status' to determine working set for adaptive non-unity build (/Users/shimada/3D-action).
+Creating makefile for ProjectGameEditor (no existing makefile)
+UbaServer - Listening on 0.0.0.0:1345
+Compiling with Mac SDK 27.2, minimum Target OS version 14.00
+Building ProjectGameEditor...
+===== Toolchain Information =====
+Using Clang compiler 21.1.6 (/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++)
+  Apple clang version 21.0.0 (clang-2100.4.1.1) Target: arm64-apple-darwin27.2.0 Thread model: posix InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin
+Using Clang archiver (/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/libtool)
+  Apple clang version 21.0.0 (clang-2100.4.1.1) Target: arm64-apple-darwin27.2.0 Thread model: posix InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin
+===== End Toolchain Information =====
+Using Unreal Build Accelerator local executor to run 17 action(s)
+  CPU 10 physical cores, 10 logical cores
+  Memory 32 GB physical, 23.89 GB/32 GB committed
+  UBA Storage capacity 40 GB
+[1/17] Compile [Apple] SharedPCH.UnrealEd.Project.ValApi.ValExpApi.Cpp20.h
+[2/17] Compile [Apple] PerModuleInline.gen.cpp
+[3/17] Compile [Apple] ProjectCheatManager.cpp
+[4/17] Compile [Apple] ProjectGame.cpp
+[5/17] Compile [Apple] ProjectGameModeBase.cpp
+[6/17] Compile [Apple] Module.ProjectGame.gen.cpp
+[7/17] Compile [Apple] BenchHISMScatterActor.cpp
+[8/17] Compile [Apple] Phase0RepTestActor.cpp
+[9/17] Compile [Apple] Phase0RepSmokeSubsystem.cpp
+[10/17] Compile [Apple] BenchmarkSubsystem.cpp
+[11/17] Compile [Apple] Phase0SanityAndGASTest.cpp
+[12/17] Compile [Apple] PerModuleInline.gen.cpp
+[13/17] Compile [Apple] ProjectGameEditor.cpp
+[14/17] Compile [Apple] ProjectPlayerController.cpp
+[15/17] Link [Apple] libUnrealEditor-ProjectGame.dylib
+[16/17] Link [Apple] libUnrealEditor-ProjectGameEditor.dylib
+[17/17] WriteMetadata ProjectGameEditor.target [NoUba]
+
+Total time in Unreal Build Accelerator local executor: 22.42 seconds
+Output binary: /Users/shimada/Documents/UE_5.8/Engine/Binaries/Mac/UnrealEditor
+Deploying ProjectGameEditor Mac Development...
+Deploying now!
+
+Result: Succeeded
+Total execution time: 26.12 seconds
+Trace written to file /Users/shimada/Library/Application Support/Epic/UnrealBuildTool/Trace.uba with size 8.3kb

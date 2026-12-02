@@ -1,0 +1,57 @@
+﻿{
+	"devices": [
+		{
+			"deviceName": "Mac-mini.local",
+			"instance": "946C692C534BD6FC3FB139991BBE1BCE",
+			"instanceName": "Mac-mini.local-23324",
+			"platform": "MacEditor",
+			"oSVersion": "macOS 27.2.1 26B131",
+			"model": "Default",
+			"gPU": "Apple M2 Pro",
+			"cPUModel": "Apple M2 Pro",
+			"rAMInGB": 32,
+			"renderMode": "SM6",
+			"rHI": "",
+			"appInstanceLog": ""
+		}
+	],
+	"reportCreatedOn": "2026.12.02-09.41.25",
+	"succeeded": 1,
+	"succeededWithWarnings": 0,
+	"failed": 0,
+	"notRun": 0,
+	"inProcess": 0,
+	"totalDuration": 0.01018008217215538,
+	"comparisonExported": false,
+	"comparisonExportDirectory": "",
+	"tests": [
+		{
+			"testDisplayName": "SanityAndGAS",
+			"fullTestPath": "Test.Phase0.SanityAndGAS",
+			"tags": [],
+			"state": "Success",
+			"deviceInstance": [
+				"946C692C534BD6FC3FB139991BBE1BCE"
+			],
+			"duration": 0.01018008217215538,
+			"dateTime": "2026.12.02-09.41.25",
+			"entries": [
+				{
+					"event":
+					{
+						"type": "Info",
+						"message": "Platform=Mac, PointerSize=8",
+						"context": "",
+						"artifact": "00000000000000000000000000000000"
+					},
+					"filename": "",
+					"lineNumber": -1,
+					"timestamp": "2026.12.02-09.41.25"
+				}
+			],
+			"warnings": 0,
+			"errors": 0,
+			"artifacts": []
+		}
+	]
+}
